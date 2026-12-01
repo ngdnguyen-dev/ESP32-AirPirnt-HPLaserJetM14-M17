@@ -249,6 +249,7 @@ static bool convert_urf_stream(StreamReader &rd,
                                UsbBufWriter &wr,
                                uint8_t *gray_row,
                                uint8_t *enc_row,
+                               uint8_t *pwg_hdr,
                                volatile bool *cancel_flag,
                                RasterProgressFn progress_fn,
                                void *progress_ctx,
@@ -266,7 +267,6 @@ static bool convert_urf_stream(StreamReader &rd,
     return false;
   }
 
-  uint8_t pwg_hdr[1796];
   uint32_t pages = 0;
 
   while (true) {
@@ -312,7 +312,7 @@ static bool convert_urf_stream(StreamReader &rd,
                pages + 1, width, height, dpi, bpp, cspace);
 
     pwg_build_sgray8_header(pwg_hdr, width, height, dpi, declared_pages, quality);
-    if (!wr.write(pwg_hdr, sizeof(pwg_hdr))) {
+    if (!wr.write(pwg_hdr, 1796)) {
       snprintf(res.error, sizeof(res.error), "USB write failed at PWG header");
       return false;
     }
@@ -453,6 +453,8 @@ static bool convert_pwg_stream(StreamReader &rd,
                                UsbBufWriter &wr,
                                uint8_t *gray_row,
                                uint8_t *enc_row,
+                               uint8_t *in_hdr,
+                               uint8_t *out_hdr,
                                volatile bool *cancel_flag,
                                RasterProgressFn progress_fn,
                                void *progress_ctx,
@@ -464,8 +466,6 @@ static bool convert_pwg_stream(StreamReader &rd,
     return false;
   }
 
-  uint8_t in_hdr[1796];
-  uint8_t out_hdr[1796];
   uint32_t pages = 0;
 
   while (true) {
@@ -509,7 +509,7 @@ static bool convert_pwg_stream(StreamReader &rd,
                pages + 1, width, height, dpi, bpp, bpc, cspace);
 
     pwg_build_sgray8_header(out_hdr, width, height, dpi, total_pages, quality);
-    if (!wr.write(out_hdr, sizeof(out_hdr))) {
+    if (!wr.write(out_hdr, 1796)) {
       snprintf(res.error, sizeof(res.error), "USB write failed at PWG header");
       return false;
     }
@@ -636,9 +636,11 @@ RasterConvertResult raster_stream_to_usb(
   uint8_t *out_buf = (uint8_t *)malloc(4096);
   uint8_t *gray_row = (uint8_t *)malloc(MAX_RASTER_WIDTH);
   uint8_t *enc_row = (uint8_t *)malloc(MAX_RASTER_WIDTH + MAX_RASTER_WIDTH / 64 + 64);
+  uint8_t *hdr_a = (uint8_t *)malloc(1796);
+  uint8_t *hdr_b = (uint8_t *)malloc(1796);
 
-  if (!in_buf || !out_buf || !gray_row || !enc_row) {
-    free(in_buf); free(out_buf); free(gray_row); free(enc_row);
+  if (!in_buf || !out_buf || !gray_row || !enc_row || !hdr_a || !hdr_b) {
+    free(in_buf); free(out_buf); free(gray_row); free(enc_row); free(hdr_a); free(hdr_b);
     snprintf(res.error, sizeof(res.error), "Out of RAM allocating raster buffers");
     return res;
   }
@@ -651,9 +653,9 @@ RasterConvertResult raster_stream_to_usb(
   if (mgot < 4) {
     snprintf(res.error, sizeof(res.error), "Empty document body (%u B)", (unsigned)mgot);
   } else if (memcmp(magic, "UNIR", 4) == 0) {
-    convert_urf_stream(rd, wr, gray_row, enc_row, cancel_flag, progress_fn, progress_ctx, res);
+    convert_urf_stream(rd, wr, gray_row, enc_row, hdr_a, cancel_flag, progress_fn, progress_ctx, res);
   } else if (memcmp(magic, "RaS2", 4) == 0) {
-    convert_pwg_stream(rd, wr, gray_row, enc_row, cancel_flag, progress_fn, progress_ctx, res);
+    convert_pwg_stream(rd, wr, gray_row, enc_row, hdr_a, hdr_b, cancel_flag, progress_fn, progress_ctx, res);
   } else if (magic[0] == 0x1B && magic[1] == '%' && magic[2] == '-') {
     // Raw PJL passthrough
     log_printf(TAG, "Raw PJL passthrough stream");
@@ -691,5 +693,7 @@ RasterConvertResult raster_stream_to_usb(
   free(out_buf);
   free(gray_row);
   free(enc_row);
+  free(hdr_a);
+  free(hdr_b);
   return res;
 }
