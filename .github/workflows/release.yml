@@ -122,7 +122,13 @@ jobs:
           (cd build && sha256sum hp_airprint_s3.ino.bin hp_airprint_s3.ino.merged.bin > SHA256SUMS.txt)
           cat build/SHA256SUMS.txt
 
-      - name: Generate Release notes
+      - name: Generate Release notes & metadata (release.json)
+        env:
+          REL_TAG: ${{ steps.ver.outputs.tag }}
+          REL_VER: ${{ steps.ver.outputs.version }}
+          REL_SHA: ${{ steps.ver.outputs.short_sha }}
+          REL_SIZE: ${{ steps.verify.outputs.ota_size }}
+          REL_REPO: ${{ github.repository }}
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
           SHA="${{ steps.ver.outputs.short_sha }}"
@@ -130,6 +136,34 @@ jobs:
           OTA_PCT="${{ steps.verify.outputs.ota_pct }}"
           BUILD_UTC=$(date -u +"%Y-%m-%d %H:%M UTC")
           CHANGELOG=$(git log -n 8 --pretty=format:"- %s (\`%h\`)")
+
+          python3 - <<'PY'
+          import datetime, json, os, subprocess
+
+          repo = os.environ["REL_REPO"]
+          tag = os.environ["REL_TAG"]
+          ver = os.environ["REL_VER"]
+          sha = os.environ["REL_SHA"]
+          size = int(os.environ["REL_SIZE"])
+          lines = subprocess.check_output(
+              ["git", "log", "-n", "6", "--pretty=format:%s (%h)"], text=True
+          ).splitlines()
+
+          meta = {
+              "tag": tag,
+              "version": ver,
+              "sha": sha,
+              "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "bin_name": "hp_airprint_s3.ino.bin",
+              "bin_size": size,
+              "bin_url": f"https://github.com/{repo}/releases/download/{tag}/hp_airprint_s3.ino.bin",
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes": lines,
+          }
+          with open("build/release.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, ensure_ascii=False)
+          print("Generated build/release.json:", os.path.getsize("build/release.json"), "B")
+          PY
 
           cat <<EOF > build/RELEASE_NOTES.md
           ## HP LaserJet M14–M17 AirPrint Bridge (${TAG})
@@ -141,8 +175,9 @@ jobs:
           ### Tệp tải về / Downloads
           | File | Mục đích / Usage |
           | :--- | :--- |
-          | **\`hp_airprint_s3.ino.bin\`** | **Cập nhật qua mạng (Web OTA)** — vào Web UI → **Cài đặt (Settings) → Cập nhật Firmware (Web OTA)**, chọn tệp này để nâng cấp không dây (giữ nguyên Wi-Fi, tên máy in, đèn RGB, mốc mực). |
+          | **\`hp_airprint_s3.ino.bin\`** | **Cập nhật qua mạng (Web OTA)** — vào Web UI → **Cài đặt (Settings) → Cập nhật Firmware (Web OTA)**, bấm **Cập nhật ngay (1 chạm)** hoặc tải tệp này để nạp thủ công (giữ nguyên Wi-Fi, tên máy in, đèn RGB, mốc mực). |
           | **\`hp_airprint_s3.ino.merged.bin\`** | **Nạp mới lần đầu qua cáp USB** (full 4 MB image nạp tại địa chỉ \`0x0\` bằng \`esptool\` hoặc Espressif Flash Download Tool). |
+          | **\`release.json\`** | Siêu dữ liệu gọn cho tính năng tự kiểm tra cập nhật không bị giới hạn GitHub API. |
           | **\`SHA256SUMS.txt\`** | Mã kiểm tra toàn vẹn SHA-256 cho cả 2 tệp \`.bin\`. |
 
           ### Thay đổi gần nhất / Recent Changes
@@ -163,6 +198,7 @@ jobs:
             gh release upload "$TAG" \
               build/hp_airprint_s3.ino.bin \
               build/hp_airprint_s3.ino.merged.bin \
+              build/release.json \
               build/SHA256SUMS.txt \
               --clobber
             gh release edit "$TAG" \
@@ -173,6 +209,7 @@ jobs:
             gh release create "$TAG" \
               build/hp_airprint_s3.ino.bin \
               build/hp_airprint_s3.ino.merged.bin \
+              build/release.json \
               build/SHA256SUMS.txt \
               --title "HP LaserJet M14-M17 AirPrint Bridge $TAG" \
               --notes-file build/RELEASE_NOTES.md \

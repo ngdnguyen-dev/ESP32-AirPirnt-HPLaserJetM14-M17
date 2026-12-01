@@ -20,3 +20,7 @@ bool ota_github_is_running();
 
 // Thread-safe snapshot of current GitHub OTA status for GET /api/ota/status.
 void ota_github_get_status(OtaGithubStatus *out);
+
+// Check latest GitHub Release without using rate-limited api.github.com (uses /releases/latest redirect + release.json).
+// Writes JSON object into json_out; returns true on success.
+bool ota_github_check_latest(String &json_out);

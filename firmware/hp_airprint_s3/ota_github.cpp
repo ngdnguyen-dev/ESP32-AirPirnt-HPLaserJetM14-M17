@@ -314,3 +314,112 @@ bool ota_github_start(const char *url, String &err_out) {
   }
   return true;
 }
+
+bool ota_github_check_latest(String &json_out) {
+  if (WiFi.status() != WL_CONNECTED) {
+    json_out = "{\"ok\":false,\"message\":\"ESP32-S3 is not connected to Wi-Fi\"}";
+    return false;
+  }
+  if (s_running) {
+    json_out = "{\"ok\":false,\"message\":\"OTA update is currently in progress\"}";
+    return false;
+  }
+
+  WiFiClientSecure *tls = new WiFiClientSecure();
+  HTTPClient *http = new HTTPClient();
+  if (!tls || !http) {
+    delete http;
+    delete tls;
+    json_out = "{\"ok\":false,\"message\":\"Out of RAM\"}";
+    return false;
+  }
+
+  tls->setInsecure();
+  String latest_url = "https://github.com/" OTA_GITHUB_REPO "/releases/latest";
+  String tag;
+
+  // 1) Resolve /releases/latest -> 302 Location: .../releases/tag/vX.Y.Z (zero API rate limit!)
+  if (http->begin(*tls, latest_url)) {
+    http->setConnectTimeout(8000);
+    http->setTimeout(8000);
+    http->setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    const char *hdrs[] = { "Location" };
+    http->collectHeaders(hdrs, 1);
+    http->addHeader("User-Agent", "ESP32-S3-HP-AirPrint/" FW_VERSION);
+    int code = http->sendRequest("HEAD");
+    if (code == HTTP_CODE_MOVED_PERMANENTLY || code == HTTP_CODE_FOUND ||
+        code == HTTP_CODE_SEE_OTHER || code == HTTP_CODE_TEMPORARY_REDIRECT ||
+        code == HTTP_CODE_PERMANENT_REDIRECT) {
+      String loc = http->header("Location");
+      int idx = loc.lastIndexOf("/tag/");
+      if (idx > 0) {
+        tag = loc.substring(idx + 5);
+        int q = tag.indexOf('?');
+        if (q >= 0) tag = tag.substring(0, q);
+        tag.trim();
+      }
+    }
+    http->end();
+    tls->stop();
+  }
+
+  if (tag.length() == 0) {
+    delete http;
+    delete tls;
+    json_out = "{\"ok\":false,\"message\":\"Could not reach GitHub Releases\"}";
+    return false;
+  }
+
+  String ver = tag;
+  if (ver.startsWith("v") || ver.startsWith("V")) ver = ver.substring(1);
+
+  // 2) Try fetching optional release.json asset (< 4 KB, zero API rate limit) for exact size & changelog
+  String meta_url = "https://github.com/" OTA_GITHUB_REPO "/releases/download/" + tag + "/release.json";
+  String meta_body;
+  for (int hop = 0; hop < 4; hop++) {
+    http->end();
+    tls->stop();
+    if (!http->begin(*tls, meta_url)) break;
+    http->setConnectTimeout(8000);
+    http->setTimeout(8000);
+    http->setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    const char *hdrs[] = { "Location" };
+    http->collectHeaders(hdrs, 1);
+    http->addHeader("User-Agent", "ESP32-S3-HP-AirPrint/" FW_VERSION);
+    http->addHeader("Accept-Encoding", "identity");
+    int code = http->GET();
+    if (code == HTTP_CODE_MOVED_PERMANENTLY || code == HTTP_CODE_FOUND ||
+        code == HTTP_CODE_SEE_OTHER || code == HTTP_CODE_TEMPORARY_REDIRECT ||
+        code == HTTP_CODE_PERMANENT_REDIRECT) {
+      String loc = http->header("Location");
+      if (!loc.startsWith("https://")) break;
+      meta_url = loc;
+      continue;
+    }
+    if (code == HTTP_CODE_OK && http->getSize() > 0 && http->getSize() <= 4096) {
+      meta_body = http->getString();
+      meta_body.trim();
+    }
+    break;
+  }
+  http->end();
+  tls->stop();
+  delete http;
+  delete tls;
+
+  if (meta_body.startsWith("{") && meta_body.endsWith("}")) {
+    // Inject "ok":true into release.json payload
+    json_out = String("{\"ok\":true,") + meta_body.substring(1);
+    log_printf(TAG, "Checked GitHub Release: %s (metadata loaded)", tag.c_str());
+    return true;
+  }
+
+  // Fallback for releases without release.json: construct standard release payload from resolved tag
+  String bin_url = "https://github.com/" OTA_GITHUB_REPO "/releases/download/" + tag + "/hp_airprint_s3.ino.bin";
+  String html_url = "https://github.com/" OTA_GITHUB_REPO "/releases/tag/" + tag;
+  json_out = "{\"ok\":true,\"tag\":\"" + tag + "\",\"version\":\"" + ver +
+             "\",\"bin_name\":\"hp_airprint_s3.ino.bin\",\"bin_size\":0,"
+             "\"bin_url\":\"" + bin_url + "\",\"html_url\":\"" + html_url + "\",\"notes\":[]}";
+  log_printf(TAG, "Checked GitHub Release: %s (redirect)", tag.c_str());
+  return true;
+}

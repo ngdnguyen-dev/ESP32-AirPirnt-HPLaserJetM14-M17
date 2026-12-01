@@ -519,6 +519,13 @@ static void handle_ota_status() {
   s_srv.send(200, "application/json", resp);
 }
 
+static void handle_ota_check() {
+  String resp;
+  bool ok = ota_github_check_latest(resp);
+  s_srv.sendHeader("Cache-Control", "no-store");
+  s_srv.send(ok ? 200 : 502, "application/json", resp);
+}
+
 static bool parse_hex24(const String &raw, uint32_t &out) {
   String c = raw;
   c.trim();
@@ -704,6 +711,7 @@ void web_ui_init(AppConfig *cfg, bool ap_mode) {
   s_srv.on("/api/ota", HTTP_POST, handle_ota_done, handle_ota_upload);
   s_srv.on("/api/ota/github", HTTP_POST, handle_ota_github);
   s_srv.on("/api/ota/status", HTTP_GET, handle_ota_status);
+  s_srv.on("/api/ota/check", HTTP_GET, handle_ota_check);
   s_srv.on("/api/reboot", HTTP_POST, handle_reboot);
   s_srv.on("/api/logs", HTTP_GET, handle_logs);
   s_srv.on("/api/logs/clear", HTTP_POST, handle_logs_clear);

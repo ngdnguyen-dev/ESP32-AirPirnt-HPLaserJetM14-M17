@@ -90,17 +90,7 @@
   const otaMergedWarn = $derived(
     Boolean(otaFile && /(merged|bootloader|partition)/i.test(otaFile.name)),
   );
-  const ghChanges = $derived.by(() => {
-    const body = otaCheck.release?.notes || '';
-    const idx = body.indexOf('### ');
-    const sub = idx >= 0 ? body.slice(body.lastIndexOf('### ')) : body;
-    return sub
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith('- '))
-      .map((l) => l.slice(2).replace(/`/g, ''))
-      .slice(0, 6);
-  });
+  const ghChanges = $derived(otaCheck.release?.notes ?? []);
 
   const ex = $derived(device.extra);
 
@@ -448,7 +438,8 @@
       toast(t('ota_err_busy'), 'error');
       return;
     }
-    if (!confirm(t('ota_gh_confirm', { tag: rel.tag, size: formatSize(rel.binSize) }))) {
+    const sizeStr = rel.binSize > 0 ? formatSize(rel.binSize) : '~1.8 MB';
+    if (!confirm(t('ota_gh_confirm', { tag: rel.tag, size: sizeStr }))) {
       return;
     }
 
@@ -851,7 +842,7 @@
             {otaCheck.hasUpdate ? t('ota_gh_avail', { tag: rel.tag }) : t('ota_gh_uptodate', { tag: rel.tag })}
           </span>
           <span class="muted small">
-            {rel.binName} · {formatSize(rel.binSize)}{rel.updatedAt ? ` · ${formatRelDate(rel.updatedAt)}` : ''}
+            {rel.binName}{rel.binSize > 0 ? ` · ${formatSize(rel.binSize)}` : ''}{rel.updatedAt ? ` · ${formatRelDate(rel.updatedAt)}` : ''}
           </span>
           <a class="small gh-link" href={rel.htmlUrl} target="_blank" rel="noreferrer">
             {t('ota_gh_view_notes')} <ExternalLink size={13} />
