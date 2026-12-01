@@ -5,8 +5,8 @@
 [![MCU](https://img.shields.io/badge/MCU-ESP32--S3-blue)](#phần-cứng-cần-chuẩn-bị)
 [![Protocols](https://img.shields.io/badge/Protocols-AirPrint%20%7C%20IPP%202.0%20%7C%20PWG__RASTER-green)](#kiến-trúc-hoạt-động)
 [![Web UI](https://img.shields.io/badge/Web%20UI-Svelte%205%20%2B%20pdf.js%20(Offline)-orange)](#tính-năng-web-ui)
-[![Release](https://img.shields.io/github/v/release/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM15a?label=Firmware%20OTA)](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM15a/releases/latest)
-[![Build](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM15a/actions/workflows/release.yml/badge.svg)](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM15a/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17?label=Firmware%20OTA)](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17/releases/latest)
+[![Build](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17/actions/workflows/release.yml/badge.svg)](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ---
@@ -83,7 +83,7 @@ flowchart LR
 ## Cài đặt & Nạp Firmware nhanh
 
 ### Cách nhanh nhất: Tải sẵn từ GitHub Releases (không cần cài IDE/biên dịch)
-Truy cập [**Releases mới nhất**](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM15a/releases/latest) (tự động build & cập nhật mỗi khi có commit mới nhờ GitHub Actions):
+Truy cập [**Releases mới nhất**](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17/releases/latest) (tự động build & cập nhật mỗi khi có commit mới nhờ GitHub Actions):
 - **Đã có sẵn firmware trên ESP32-S3 (Cập nhật không dây Web OTA):** Tải **`hp_airprint_s3.ino.bin`** → mở Web UI → **Cài đặt → Cập nhật Firmware qua mạng (OTA)** → chọn tệp và bấm **Tải lên & Cập nhật** (giữ nguyên Wi-Fi, tên máy in, đèn RGB và mốc mực).
 - **Nạp mới lần đầu qua cáp USB:** Tải **`hp_airprint_s3.ino.merged.bin`** và nạp tại địa chỉ `0x0` bằng `esptool` hoặc Espressif Flash Download Tool.
 
@@ -127,7 +127,7 @@ cd firmware\hp_airprint_s3
 ## Cấu trúc thư mục
 
 ```text
-ESP32-AirPirnt-HPLaserJetM15a/
+ESP32-AirPirnt-HPLaserJetM14-M17/
 ├── firmware/
 │   └── hp_airprint_s3/        # Firmware ESP32-S3 (Arduino Core 3.x / ESP-IDF 5.x)
 │       ├── hp_airprint_s3.ino # Entry point, Wi-Fi STA/AP, nút BOOT, serial shortcuts

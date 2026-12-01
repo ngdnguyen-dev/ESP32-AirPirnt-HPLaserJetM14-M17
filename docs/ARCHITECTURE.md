@@ -1,6 +1,6 @@
 # System Architecture & Technical Deep Dive
 
-This document explains how **ESP32-AirPrint-HPLaserJetM15a** turns a USB-only **HP LaserJet Pro M14–M17** printer into a fully driverless Wi-Fi AirPrint / IPP Everywhere printer using a single **ESP32-S3**.
+This document explains how **ESP32-AirPrint-HPLaserJetM14-M17** turns a USB-only **HP LaserJet Pro M14–M17** printer into a fully driverless Wi-Fi AirPrint / IPP Everywhere printer using a single **ESP32-S3**.
 
 ---
 

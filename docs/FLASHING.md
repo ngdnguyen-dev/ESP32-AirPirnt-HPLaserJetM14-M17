@@ -57,7 +57,7 @@ cd firmware\hp_airprint_s3
 Because the `min_spiffs` partition scheme reserves **two 1.9 MB OTA slots (`app0` & `app1`)**, all future firmware updates can be done wirelessly right from your browser — without unplugging the ESP32-S3 from the printer!
 
 1. Get **`hp_airprint_s3.ino.bin`**:
-   - **Pre-built (easiest):** Download `hp_airprint_s3.ino.bin` directly from [**GitHub Releases (Latest)**](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM15a/releases/latest) (auto-built and updated on every push to `main` via `.github/workflows/release.yml`).
+   - **Pre-built (easiest):** Download `hp_airprint_s3.ino.bin` directly from [**GitHub Releases (Latest)**](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17/releases/latest) (auto-built and updated on every push to `main` via `.github/workflows/release.yml`).
    - **Or build locally with `arduino-cli`:**
      ```bash
      arduino-cli compile \
