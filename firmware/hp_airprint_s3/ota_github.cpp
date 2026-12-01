@@ -57,11 +57,22 @@ bool ota_github_is_running() {
   return s_running;
 }
 
+static String extract_host(const String &url) {
+  int p = url.indexOf("://");
+  if (p < 0) return "";
+  int start = p + 3;
+  int slash = url.indexOf('/', start);
+  String host = (slash < 0) ? url.substring(start) : url.substring(start, slash);
+  int colon = host.indexOf(':');
+  if (colon >= 0) host = host.substring(0, colon);
+  return host;
+}
+
 static void ota_gh_task(void *arg) {
   (void)arg;
   String cur_url(s_target_url);
-  WiFiClientSecure *tls = new WiFiClientSecure();
-  HTTPClient *http = new HTTPClient();
+  WiFiClientSecure *tls = nullptr;
+  HTTPClient *http = nullptr;
   uint8_t *buf = (uint8_t *)malloc(4096);
   bool update_started = false;
   bool success = false;
@@ -78,35 +89,56 @@ static void ota_gh_task(void *arg) {
     rgb_led_preview(255, 20, 0, 3000);
   };
 
-  if (!tls || !http || !buf) {
+  if (!buf) {
     fail("Out of RAM for HTTPS OTA");
     goto cleanup;
   }
 
-  tls->setInsecure();
   set_status("connecting", 0, 0, "Connecting to GitHub Releases...");
   rgb_led_preview(0, 140, 255, 30000);
 
   {
     int code = 0;
     for (int hop = 0; hop < 5; hop++) {
-      http->end();
-      tls->stop();
+      if (http) { http->end(); delete http; http = nullptr; }
+      if (tls) { tls->stop(); delete tls; tls = nullptr; }
+
+      String host = extract_host(cur_url);
+      IPAddress resolved_ip;
+      bool dns_ok = host.length() > 0 && WiFi.hostByName(host.c_str(), resolved_ip);
+      log_printf(TAG, "GitHub OTA GET (hop %d): host=%s ip=%s heap=%u",
+                 hop + 1, host.c_str(), dns_ok ? resolved_ip.toString().c_str() : "DNS_FAIL",
+                 ESP.getFreeHeap());
+
+      tls = new WiFiClientSecure();
+      http = new HTTPClient();
+      if (!tls || !http) {
+        fail("Out of RAM for TLS client");
+        goto cleanup;
+      }
+      tls->setInsecure();
+      tls->setHandshakeTimeout(15);
+
       if (!http->begin(*tls, cur_url)) {
         fail("HTTPS connection setup failed");
         goto cleanup;
       }
+      http->setReuse(false);
       http->setConnectTimeout(15000);
       http->setTimeout(20000);
       http->setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+      http->setUserAgent("ESP32-S3-HP-AirPrint/" FW_VERSION);
+      http->setAcceptEncoding("identity");
       const char *hdrs[] = { "Location" };
       http->collectHeaders(hdrs, 1);
-      http->addHeader("User-Agent", "ESP32-S3-HP-AirPrint/" FW_VERSION);
-      http->addHeader("Accept-Encoding", "identity");
 
-      log_printf(TAG, "GitHub OTA GET (hop %d): %.88s%s", hop + 1, cur_url.c_str(),
-                 cur_url.length() > 88 ? "..." : "");
       code = http->GET();
+      if (code < 0) {
+        char tls_err[96] = "";
+        int err_no = tls->lastError(tls_err, sizeof(tls_err));
+        log_printf(TAG, "Hop %d GET err=%d (%s) tls_err=%d (%s)",
+                   hop + 1, code, http->errorToString(code).c_str(), err_no, tls_err);
+      }
       if (code == HTTP_CODE_MOVED_PERMANENTLY || code == HTTP_CODE_FOUND ||
           code == HTTP_CODE_SEE_OTHER || code == HTTP_CODE_TEMPORARY_REDIRECT ||
           code == HTTP_CODE_PERMANENT_REDIRECT) {
@@ -377,16 +409,22 @@ bool ota_github_check_latest(String &json_out) {
   String meta_url = "https://github.com/" OTA_GITHUB_REPO "/releases/download/" + tag + "/release.json";
   String meta_body;
   for (int hop = 0; hop < 4; hop++) {
-    http->end();
-    tls->stop();
+    delete http;
+    delete tls;
+    tls = new WiFiClientSecure();
+    http = new HTTPClient();
+    if (!tls || !http) break;
+    tls->setInsecure();
+    tls->setHandshakeTimeout(10);
     if (!http->begin(*tls, meta_url)) break;
+    http->setReuse(false);
     http->setConnectTimeout(8000);
     http->setTimeout(8000);
     http->setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    http->setUserAgent("ESP32-S3-HP-AirPrint/" FW_VERSION);
+    http->setAcceptEncoding("identity");
     const char *hdrs[] = { "Location" };
     http->collectHeaders(hdrs, 1);
-    http->addHeader("User-Agent", "ESP32-S3-HP-AirPrint/" FW_VERSION);
-    http->addHeader("Accept-Encoding", "identity");
     int code = http->GET();
     if (code == HTTP_CODE_MOVED_PERMANENTLY || code == HTTP_CODE_FOUND ||
         code == HTTP_CODE_SEE_OTHER || code == HTTP_CODE_TEMPORARY_REDIRECT ||
@@ -402,10 +440,8 @@ bool ota_github_check_latest(String &json_out) {
     }
     break;
   }
-  http->end();
-  tls->stop();
-  delete http;
-  delete tls;
+  if (http) { http->end(); delete http; }
+  if (tls) { tls->stop(); delete tls; }
 
   if (meta_body.startsWith("{") && meta_body.endsWith("}")) {
     // Inject "ok":true into release.json payload
