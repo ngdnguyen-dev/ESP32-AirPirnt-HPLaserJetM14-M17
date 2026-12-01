@@ -1,0 +1,362 @@
+#include "web_ui.h"
+#include "web_assets.h"
+#include "usb_ipp.h"
+#include "ipp_probe.h"
+#include "ipp_proxy.h"
+#include "airprint_mdns.h"
+#include "log_ring.h"
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+
+static const char *TAG = "WEB";
+
+static WebServer s_srv(80);
+static DNSServer s_dns;
+static AppConfig *s_cfg = nullptr;
+static bool s_ap_mode = false;
+static bool s_dns_running = false;
+static bool s_reboot_pending = false;
+static uint32_t s_reboot_at = 0;
+
+static String json_escape(const char *s) {
+  String out;
+  if (!s) return out;
+  out.reserve(strlen(s) + 8);
+  for (; *s; s++) {
+    char c = *s;
+    if (c == '"') out += "\\\"";
+    else if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if ((uint8_t)c >= 0x20) out += c;
+  }
+  return out;
+}
+
+static bool serve_static_asset(const char *path) {
+  const WebAsset *a = web_asset_find(path);
+  if (!a) return false;
+
+  if (s_srv.hasHeader("If-None-Match") && s_srv.header("If-None-Match") == a->etag) {
+    s_srv.sendHeader("ETag", a->etag);
+    s_srv.send(304, "", "");
+    return true;
+  }
+
+  s_srv.sendHeader("Content-Encoding", "gzip");
+  s_srv.sendHeader("ETag", a->etag);
+  if (strncmp(a->path, "/assets/", 8) == 0) {
+    s_srv.sendHeader("Cache-Control", "public, max-age=31536000, immutable");
+  } else {
+    s_srv.sendHeader("Cache-Control", "no-cache");
+  }
+  s_srv.send_P(200, a->content_type, (const char *)a->data, a->len);
+  return true;
+}
+
+static void handle_root() {
+  if (!serve_static_asset("/index.html")) {
+    s_srv.send(500, "text/plain", "Web UI assets missing");
+  }
+}
+
+static void handle_state() {
+  static uint32_t last_ps_ms = 0;
+  ProxyStats p;
+  ipp_proxy_get_stats(&p);
+  if (p.active_job_id == 0 && usb_ipp_has_ipp_channels() && (millis() - last_ps_ms) >= 5000) {
+    last_ps_ms = millis();
+    uint8_t ps = 0x18;
+    usb_ipp_get_port_status(&ps);
+  }
+
+  UsbPrinterInfo u;
+  usb_ipp_get_info(&u);
+  PrinterCaps c;
+  ipp_caps_get(&c);
+  ProxyJob jobs[PROXY_MAX_JOBS];
+  size_t njobs = ipp_proxy_get_jobs(jobs, PROXY_MAX_JOBS);
+
+  String ip = s_ap_mode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+  char vp[16];
+  snprintf(vp, sizeof(vp), "%04X:%04X", u.vid, u.pid);
+
+  const char *pstate = "idle";
+  if (p.active_job_id != 0 || c.state == 4) pstate = "processing";
+  else if (!u.has_raw_printer || (u.port_status & 0x20) || !(u.port_status & 0x08) || c.state == 5) pstate = "stopped";
+
+  const char *pmessage = "Ready";
+  if (!u.connected) pmessage = "Printer not connected";
+  else if (!u.has_raw_printer) pmessage = "USB connected (no Printer interface)";
+  else if (p.active_job_id != 0) pmessage = "Printing";
+  else if (u.port_status & 0x20) pmessage = "Out of paper";
+  else if (!(u.port_status & 0x08)) pmessage = "Printer error";
+  else if (c.state == 5) pmessage = "Stopped";
+
+  String j;
+  j.reserve(2400);
+  j += "{";
+
+  // 1) Svelte UI standard `printer` snapshot
+  j += "\"printer\":{";
+  j += "\"name\":\"" + json_escape(s_cfg ? s_cfg->printer_name : "HP LaserJet") + "\",";
+  j += "\"model\":\"" + json_escape(c.make_model[0] ? c.make_model : u.product) + "\",";
+  j += "\"connected\":" + String(u.has_ipp_usb ? "true" : "false") + ",";
+  j += "\"state\":\"" + String(pstate) + "\",";
+  j += "\"message\":\"" + json_escape(pmessage) + "\",";
+
+  // reasons array (split CSV c.state_reasons, skipping "none")
+  j += "\"reasons\":[";
+  if (u.connected && c.probed && c.state_reasons[0] && strcmp(c.state_reasons, "none") != 0) {
+    bool first = true;
+    const char *rp = c.state_reasons;
+    while (*rp) {
+      const char *comma = strchr(rp, ',');
+      size_t rlen = comma ? (size_t)(comma - rp) : strlen(rp);
+      if (rlen > 0 && !(rlen == 4 && strncmp(rp, "none", 4) == 0)) {
+        char tok[64];
+        if (rlen >= sizeof(tok)) rlen = sizeof(tok) - 1;
+        memcpy(tok, rp, rlen);
+        tok[rlen] = '\0';
+        if (!first) j += ",";
+        j += "\"" + json_escape(tok) + "\"";
+        first = false;
+      }
+      if (!comma) break;
+      rp = comma + 1;
+    }
+  }
+  j += "],";
+
+  // supplies (Black toner - only emit when known)
+  j += "\"supplies\":[";
+  if (u.has_raw_printer && c.probed && c.toner_level >= 0) {
+    j += "{\"name\":\"Black Toner\",\"color\":\"#111827\",\"level\":" + String(c.toner_level) + "}";
+  }
+  j += "],";
+
+  j += "\"active\":" + String(p.active_job_id) + ",";
+  j += "\"jobs\":[";
+  for (size_t i = 0; i < njobs; i++) {
+    if (i > 0) j += ",";
+    j += "{\"id\":" + String(jobs[i].id) + ",";
+    j += "\"name\":\"" + json_escape(jobs[i].name) + "\",";
+    j += "\"user\":\"" + json_escape(jobs[i].user) + "\",";
+    j += "\"state\":\"" + json_escape(jobs[i].state) + "\",";
+    j += "\"reason\":\"\",";
+    j += "\"pages\":" + String(jobs[i].pages) + ",";
+    j += "\"bytes\":" + String(jobs[i].bytes) + ",";
+    j += "\"time\":0}";
+  }
+  j += "]";
+  j += "},";
+
+  // 2) Extended HP / USB / Wi-Fi diagnostics for SettingsView
+  j += "\"usb\":{";
+  j += "\"connected\":" + String(u.connected ? "true" : "false") + ",";
+  j += "\"has_ipp_usb\":" + String(u.has_ipp_usb ? "true" : "false") + ",";
+  j += "\"ipp_channels\":" + String(u.ipp_channel_count) + ",";
+  j += "\"vid_pid\":\"" + String(vp) + "\",";
+  j += "\"manufacturer\":\"" + json_escape(u.manufacturer) + "\",";
+  j += "\"product\":\"" + json_escape(u.product) + "\",";
+  j += "\"serial\":\"" + json_escape(u.serial) + "\",";
+  j += "\"interfaces\":\"" + json_escape(u.iface_summary) + "\",";
+  j += "\"ieee1284\":\"" + json_escape(u.ieee1284_id) + "\"";
+  j += "},";
+
+  j += "\"ipp\":{";
+  j += "\"probed\":" + String(c.probed ? "true" : "false") + ",";
+  j += "\"make_model\":\"" + json_escape(c.make_model) + "\",";
+  j += "\"urf\":\"" + json_escape(c.urf) + "\",";
+  j += "\"pdl\":\"" + json_escape(c.pdl) + "\",";
+  j += "\"uuid\":\"" + json_escape(c.uuid) + "\",";
+  j += "\"state\":" + String(c.state) + ",";
+  j += "\"state_reasons\":\"" + json_escape(c.state_reasons) + "\",";
+  j += "\"toner_level\":" + String(c.toner_level) + ",";
+  j += "\"preferred_dpi\":" + String(c.preferred_dpi) + ",";
+  j += "\"color\":" + String(c.color ? "true" : "false");
+  j += "},";
+
+  j += "\"proxy\":{";
+  j += "\"total_requests\":" + String(p.total_requests) + ",";
+  j += "\"print_requests\":" + String(p.print_requests) + ",";
+  j += "\"bytes_sent\":" + String((unsigned long)p.bytes_sent_to_printer) + ",";
+  j += "\"errors\":" + String(p.errors);
+  j += "},";
+
+  j += "\"net\":{";
+  j += "\"ap_mode\":" + String(s_ap_mode ? "true" : "false") + ",";
+  j += "\"ssid\":\"" + json_escape(s_ap_mode ? "HP-AirPrint-Setup" : WiFi.SSID().c_str()) + "\",";
+  j += "\"ip\":\"" + ip + "\",";
+  j += "\"rssi\":" + String(s_ap_mode ? 0 : WiFi.RSSI());
+  j += "},";
+
+  j += "\"cfg\":{";
+  j += "\"wifi_ssid\":\"" + json_escape(s_cfg ? s_cfg->wifi_ssid : "") + "\",";
+  j += "\"printer_name\":\"" + json_escape(s_cfg ? s_cfg->printer_name : "") + "\",";
+  j += "\"hostname\":\"" + json_escape(s_cfg ? s_cfg->hostname : "") + "\"";
+  j += "},";
+
+  j += "\"sys\":{";
+  j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
+  j += "\"uptime_s\":" + String(millis() / 1000UL);
+  j += "}";
+  j += "}";
+
+  s_srv.sendHeader("Cache-Control", "no-store");
+  s_srv.send(200, "application/json", j);
+}
+
+static void handle_scan() {
+  int n = WiFi.scanNetworks();
+  String j = "[";
+  for (int i = 0; i < n; i++) {
+    if (i > 0) j += ",";
+    j += "{\"ssid\":\"" + json_escape(WiFi.SSID(i).c_str()) + "\",";
+    j += "\"rssi\":" + String(WiFi.RSSI(i)) + ",";
+    j += "\"open\":" + String(WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "true" : "false") + "}";
+  }
+  j += "]";
+  WiFi.scanDelete();
+  s_srv.send(200, "application/json", j);
+}
+
+static void handle_config() {
+  if (!s_cfg) {
+    s_srv.send(500, "application/json", "{\"ok\":false,\"message\":\"No config\"}");
+    return;
+  }
+  String ssid = s_srv.arg("ssid");
+  String pass = s_srv.arg("pass");
+  String name = s_srv.arg("name");
+  String host = s_srv.arg("host");
+
+  ssid.trim();
+  name.trim();
+  host.trim();
+  if (ssid.length() == 0) {
+    s_srv.send(400, "application/json", "{\"ok\":false,\"message\":\"SSID khong duoc de trong\"}");
+    return;
+  }
+
+  bool same_ssid = (strcmp(s_cfg->wifi_ssid, ssid.c_str()) == 0);
+  strlcpy(s_cfg->wifi_ssid, ssid.c_str(), sizeof(s_cfg->wifi_ssid));
+  if (!same_ssid || pass.length() > 0) {
+    strlcpy(s_cfg->wifi_pass, pass.c_str(), sizeof(s_cfg->wifi_pass));
+  }
+  if (name.length() > 0) strlcpy(s_cfg->printer_name, name.c_str(), sizeof(s_cfg->printer_name));
+  if (host.length() > 0) strlcpy(s_cfg->hostname, host.c_str(), sizeof(s_cfg->hostname));
+
+  config_save(s_cfg);
+  log_printf(TAG, "Saved config: SSID=\"%s\" Name=\"%s\" Host=\"%s\"",
+             s_cfg->wifi_ssid, s_cfg->printer_name, s_cfg->hostname);
+
+  s_srv.send(200, "application/json",
+             "{\"ok\":true,\"message\":\"Da luu! ESP32-S3 se khoi dong lai sau 2 giay va ket noi Wi-Fi moi.\"}");
+  s_reboot_pending = true;
+  s_reboot_at = millis() + 2000;
+}
+
+static void handle_probe() {
+  bool ok = ipp_probe_printer();
+  if (ok && s_cfg && !s_ap_mode) {
+    airprint_mdns_update(s_cfg->hostname, s_cfg->printer_name);
+  }
+  String resp = String("{\"ok\":") + (ok ? "true" : "false") +
+                ",\"message\":\"" + (ok ? "Da doc thong tin IPP va cap nhat AirPrint!" : "Khong doc duoc IPP tu may in (kiem tra cap USB / log)") + "\"}";
+  s_srv.send(200, "application/json", resp);
+}
+
+static void handle_testprint() {
+  String msg;
+  bool ok = ipp_send_test_page(msg);
+  ipp_proxy_record_job("Test Page (A4)", "Web UI", ok, 0, 1);
+  String resp = String("{\"ok\":") + (ok ? "true" : "false") +
+                ",\"message\":\"" + json_escape(msg.c_str()) + "\"}";
+  s_srv.send(200, "application/json", resp);
+}
+
+static void handle_usbreset() {
+  bool ok = usb_ipp_soft_reset();
+  String resp = String("{\"ok\":") + (ok ? "true" : "false") +
+                ",\"message\":\"" + (ok ? "Da gui lenh USB Soft Reset" : "Khong gui duoc lenh Reset (chua cam may in)") + "\"}";
+  s_srv.send(200, "application/json", resp);
+}
+
+static void handle_reboot() {
+  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Dang khoi dong lai ESP32-S3...\"}");
+  s_reboot_pending = true;
+  s_reboot_at = millis() + 1000;
+}
+
+static void handle_logs() {
+  s_srv.sendHeader("Cache-Control", "no-store");
+  s_srv.send(200, "text/plain; charset=utf-8", log_ring_dump());
+}
+
+static void handle_logs_clear() {
+  log_ring_clear();
+  s_srv.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handle_not_found() {
+  String uri = s_srv.uri();
+  if (s_srv.method() == HTTP_GET && serve_static_asset(uri.c_str())) {
+    return;
+  }
+  if (uri == "/favicon.ico") {
+    s_srv.send(204, "", "");
+    return;
+  }
+  if (s_ap_mode && !uri.startsWith("/api/")) {
+    s_srv.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+    s_srv.send(302, "text/plain", "");
+    return;
+  }
+  s_srv.send(404, "text/plain", "Not Found");
+}
+
+void web_ui_init(AppConfig *cfg, bool ap_mode) {
+  s_cfg = cfg;
+  web_ui_set_ap_mode(ap_mode);
+
+  const char *hdrs[] = { "If-None-Match" };
+  s_srv.collectHeaders(hdrs, 1);
+
+  s_srv.on("/", HTTP_GET, handle_root);
+  s_srv.on("/api/state", HTTP_GET, handle_state);
+  s_srv.on("/api/status", HTTP_GET, handle_state);
+  s_srv.on("/api/scan", HTTP_GET, handle_scan);
+  s_srv.on("/api/config", HTTP_POST, handle_config);
+  s_srv.on("/api/probe", HTTP_POST, handle_probe);
+  s_srv.on("/api/testprint", HTTP_POST, handle_testprint);
+  s_srv.on("/api/usbreset", HTTP_POST, handle_usbreset);
+  s_srv.on("/api/reboot", HTTP_POST, handle_reboot);
+  s_srv.on("/api/logs", HTTP_GET, handle_logs);
+  s_srv.on("/api/logs/clear", HTTP_POST, handle_logs_clear);
+  s_srv.onNotFound(handle_not_found);
+  s_srv.begin();
+  log_printf(TAG, "Full Svelte Web UI + pdf.js started on port 80");
+}
+
+void web_ui_set_ap_mode(bool ap_mode) {
+  s_ap_mode = ap_mode;
+  if (ap_mode && !s_dns_running) {
+    s_dns.start(53, "*", WiFi.softAPIP());
+    s_dns_running = true;
+  } else if (!ap_mode && s_dns_running) {
+    s_dns.stop();
+    s_dns_running = false;
+  }
+}
+
+void web_ui_loop() {
+  if (s_dns_running) s_dns.processNextRequest();
+  s_srv.handleClient();
+  if (s_reboot_pending && (int32_t)(millis() - s_reboot_at) >= 0) {
+    ESP.restart();
+  }
+}

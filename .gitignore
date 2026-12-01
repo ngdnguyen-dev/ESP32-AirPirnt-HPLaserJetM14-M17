@@ -1,0 +1,27 @@
+# Build outputs
+firmware/hp_airprint_s3/build/
+*.bin
+*.elf
+*.map
+*.o
+*.d
+
+# Node / Web build
+web/node_modules/
+web/dist/
+web/.svelte-kit/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+.env
+.env.local

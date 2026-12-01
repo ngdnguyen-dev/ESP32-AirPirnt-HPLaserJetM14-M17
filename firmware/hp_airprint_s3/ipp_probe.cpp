@@ -1,0 +1,293 @@
+#include "ipp_probe.h"
+#include "usb_ipp.h"
+#include "urf_to_pwg.h"
+#include "log_ring.h"
+
+#include <WiFi.h>
+#include <esp_mac.h>
+#include <string.h>
+#include <stdlib.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+static const char *TAG = "IPP";
+
+static PrinterCaps s_caps;
+static SemaphoreHandle_t s_caps_mtx = nullptr;
+
+static void make_deterministic_uuid(char *out, size_t cap) {
+  uint8_t mac[6] = {};
+  esp_efuse_mac_get_default(mac);
+  snprintf(out, cap, "45535033-3253-4300-8000-%02x%02x%02x%02x%02x%02x",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static void extract_1284_field(const char *id, const char *key, char *out, size_t cap) {
+  if (!id || !key || !out || cap == 0) return;
+  size_t klen = strlen(key);
+  const char *p = id;
+  while (*p) {
+    if (strncasecmp(p, key, klen) == 0 && p[klen] == ':') {
+      p += klen + 1;
+      size_t n = 0;
+      while (p[n] && p[n] != ';' && n + 1 < cap) {
+        out[n] = p[n];
+        n++;
+      }
+      out[n] = '\0';
+      return;
+    }
+    const char *semi = strchr(p, ';');
+    if (!semi) break;
+    p = semi + 1;
+  }
+}
+
+void ipp_caps_init_defaults() {
+  if (!s_caps_mtx) s_caps_mtx = xSemaphoreCreateMutex();
+  if (xSemaphoreTake(s_caps_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    memset(&s_caps, 0, sizeof(s_caps));
+    strlcpy(s_caps.make_model, "HP LaserJet M15a", sizeof(s_caps.make_model));
+    strlcpy(s_caps.usb_mfg, "HP", sizeof(s_caps.usb_mfg));
+    strlcpy(s_caps.usb_mdl, "HP LaserJet M14-M17", sizeof(s_caps.usb_mdl));
+    make_deterministic_uuid(s_caps.uuid, sizeof(s_caps.uuid));
+    strlcpy(s_caps.urf, "V1.4,W8,SRGB24,CP1,RS300-600,DM1,PQ4", sizeof(s_caps.urf));
+    strlcpy(s_caps.pdl, "image/urf,image/pwg-raster,application/octet-stream", sizeof(s_caps.pdl));
+    s_caps.color = false;
+    s_caps.duplex = false;
+    s_caps.state = 3;
+    strlcpy(s_caps.state_reasons, "none", sizeof(s_caps.state_reasons));
+    s_caps.toner_level = -1;
+    s_caps.preferred_dpi = 600;
+    xSemaphoreGive(s_caps_mtx);
+  }
+}
+
+void ipp_caps_get(PrinterCaps *out) {
+  if (!out) return;
+  if (s_caps_mtx && xSemaphoreTake(s_caps_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    *out = s_caps;
+    xSemaphoreGive(s_caps_mtx);
+  } else {
+    memset(out, 0, sizeof(*out));
+  }
+}
+
+bool ipp_probe_printer() {
+  if (!usb_ipp_has_ipp_channels()) {
+    log_printf(TAG, "Skip probe: USB printer IF 0 not ready");
+    return false;
+  }
+
+  UsbPrinterInfo uinfo;
+  usb_ipp_get_info(&uinfo);
+
+  PrinterCaps caps;
+  ipp_caps_get(&caps);
+
+  if (uinfo.manufacturer[0]) strlcpy(caps.usb_mfg, uinfo.manufacturer, sizeof(caps.usb_mfg));
+  if (uinfo.product[0]) {
+    strlcpy(caps.usb_mdl, uinfo.product, sizeof(caps.usb_mdl));
+    strlcpy(caps.make_model, uinfo.product, sizeof(caps.make_model));
+  }
+  if (uinfo.ieee1284_id[0]) {
+    char mfg[48] = "", mdl[64] = "", des[96] = "";
+    extract_1284_field(uinfo.ieee1284_id, "MFG", mfg, sizeof(mfg));
+    extract_1284_field(uinfo.ieee1284_id, "MDL", mdl, sizeof(mdl));
+    extract_1284_field(uinfo.ieee1284_id, "DES", des, sizeof(des));
+    if (mfg[0]) strlcpy(caps.usb_mfg, mfg, sizeof(caps.usb_mfg));
+    if (mdl[0]) strlcpy(caps.usb_mdl, mdl, sizeof(caps.usb_mdl));
+    if (des[0]) strlcpy(caps.make_model, des, sizeof(caps.make_model));
+    else if (mdl[0]) strlcpy(caps.make_model, mdl, sizeof(caps.make_model));
+  }
+
+  // Query live hardware port status over EP0 (no Bulk IN!)
+  uint8_t ps = 0x18;
+  bool got_ps = usb_ipp_get_port_status(&ps);
+  if (got_ps) {
+    if (ps & 0x20) {
+      caps.state = 5;
+      strlcpy(caps.state_reasons, "media-empty", sizeof(caps.state_reasons));
+    } else if (!(ps & 0x08)) {
+      caps.state = 5;
+      strlcpy(caps.state_reasons, "other-error", sizeof(caps.state_reasons));
+    } else {
+      caps.state = 3;
+      strlcpy(caps.state_reasons, "none", sizeof(caps.state_reasons));
+    }
+  } else {
+    caps.state = 3;
+    strlcpy(caps.state_reasons, "none", sizeof(caps.state_reasons));
+  }
+
+  strlcpy(caps.urf, "V1.4,W8,SRGB24,CP1,RS300-600,DM1,PQ4", sizeof(caps.urf));
+  strlcpy(caps.pdl, "image/urf,image/pwg-raster,application/octet-stream", sizeof(caps.pdl));
+  caps.color = false;
+  caps.duplex = false;
+  caps.preferred_dpi = 600;
+  caps.probed = true;
+
+  if (xSemaphoreTake(s_caps_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    s_caps = caps;
+    xSemaphoreGive(s_caps_mtx);
+  }
+
+  log_printf(TAG, "Printer ready: \"%s\" (IF0 PWG_RASTER 300/600dpi sgray_8, port=0x%02X, state=%s)",
+             caps.make_model, ps, caps.state_reasons);
+  return true;
+}
+
+// Low-toner crisp A4 600 dpi PWG_RASTER test page sent 1-way over USB IF 0!
+bool ipp_send_test_page(String &err_msg) {
+  if (!usb_ipp_has_ipp_channels()) {
+    err_msg = "May in chua ket noi cong USB OTG";
+    return false;
+  }
+
+  const uint32_t dpi = 600;
+  const uint32_t width = 4961;  // A4 210mm @ 600 dpi
+  const uint32_t height = 7016; // A4 297mm @ 600 dpi
+
+  int ch = usb_ipp_acquire(15000);
+  if (ch < 0) {
+    err_msg = "May in dang ban in trang khac";
+    return false;
+  }
+
+  uint8_t *row = (uint8_t *)malloc(width);
+  uint8_t *enc = (uint8_t *)malloc(width + 256);
+  uint8_t *out = (uint8_t *)malloc(4096);
+  if (!row || !enc || !out) {
+    free(row); free(enc); free(out);
+    usb_ipp_release(ch);
+    err_msg = "Thieu RAM khi tao trang in thu";
+    return false;
+  }
+
+  size_t out_pos = 0;
+  uint32_t total_sent = 0;
+  bool ok = true;
+
+  auto flush_out = [&]() -> bool {
+    if (!ok) return false;
+    if (out_pos == 0) return true;
+    int w = usb_ipp_write(ch, out, out_pos, 30000);
+    if (w != (int)out_pos) {
+      ok = false;
+      return false;
+    }
+    total_sent += (uint32_t)out_pos;
+    out_pos = 0;
+    return true;
+  };
+
+  auto emit = [&](const uint8_t *data, size_t len) -> bool {
+    while (len > 0 && ok) {
+      size_t sp = 4096 - out_pos;
+      if (sp == 0 && !flush_out()) return false;
+      sp = 4096 - out_pos;
+      size_t take = len < sp ? len : sp;
+      memcpy(out + out_pos, data, take);
+      out_pos += take;
+      data += take;
+      len -= take;
+    }
+    return ok;
+  };
+
+  auto emit_rows = [&](uint32_t count) -> bool {
+    size_t elen = pwg_encode_gray8_row(row, width, enc);
+    while (count > 0 && ok) {
+      uint32_t rep = count > 256 ? 256 : count;
+      uint8_t rb = (uint8_t)(rep - 1);
+      emit(&rb, 1);
+      emit(enc, elen);
+      count -= rep;
+    }
+    return ok;
+  };
+
+  log_printf(TAG, "Sending PWG_RASTER A4 600dpi test page on IF 0...");
+  uint32_t t0 = millis();
+
+  const char *pjl_start = "\x1b%-12345X@PJL JOB\r\n@PJL ENTER LANGUAGE=PWG_RASTER\r\nRaS2";
+  emit((const uint8_t *)pjl_start, strlen(pjl_start));
+
+  uint8_t pwg_hdr[1796];
+  pwg_build_sgray8_header(pwg_hdr, width, height, dpi, 1, 4);
+  emit(pwg_hdr, sizeof(pwg_hdr));
+
+  const uint32_t margin = 360; // 15.2 mm
+  const uint32_t border = 10;  // thin crisp 0.42 mm line (low toner)
+  uint32_t y = 0;
+
+  // 1. Top white margin
+  memset(row, 0xFF, width);
+  emit_rows(margin); y += margin;
+
+  // 2. Top border line
+  memset(row, 0xFF, width);
+  memset(row + margin, 0x00, width - 2 * margin);
+  emit_rows(border); y += border;
+
+  // 3. Framed gap
+  memset(row, 0xFF, width);
+  memset(row + margin, 0x00, border);
+  memset(row + width - margin - border, 0x00, border);
+  emit_rows(200); y += 200;
+
+  // 4. Compact low-toner 4-step grayscale bar (0%, 25%, 50%, 75% black)
+  memset(row, 0xFF, width);
+  memset(row + margin, 0x00, border);
+  memset(row + width - margin - border, 0x00, border);
+  const uint32_t bar_x = margin + 200;
+  const uint32_t bar_w = width - 2 * bar_x;
+  const uint8_t shades[4] = { 0x00, 0x55, 0xAA, 0xDD };
+  for (uint32_t x = 0; x < bar_w; x++) {
+    row[bar_x + x] = shades[(x * 4) / bar_w];
+  }
+  emit_rows(48); y += 48;
+
+  // 5. Crisp tick ruler underneath
+  memset(row, 0xFF, width);
+  memset(row + margin, 0x00, border);
+  memset(row + width - margin - border, 0x00, border);
+  for (uint32_t x = bar_x; x < bar_x + bar_w; x++) {
+    if (((x - bar_x) % 236) < 6) row[x] = 0x00; // 10mm ticks @ 600dpi
+  }
+  emit_rows(40); y += 40;
+
+  // 6. Clean framed body
+  uint32_t rem_body = height - margin - border - y;
+  memset(row, 0xFF, width);
+  memset(row + margin, 0x00, border);
+  memset(row + width - margin - border, 0x00, border);
+  emit_rows(rem_body); y += rem_body;
+
+  // 7. Bottom border
+  memset(row, 0xFF, width);
+  memset(row + margin, 0x00, width - 2 * margin);
+  emit_rows(border); y += border;
+
+  // 8. Bottom margin
+  memset(row, 0xFF, width);
+  if (y < height) emit_rows(height - y);
+
+  const char *pjl_eoj = "\x1b%-12345X@PJL EOJ\r\n\x1b%-12345X";
+  emit((const uint8_t *)pjl_eoj, strlen(pjl_eoj));
+  flush_out();
+
+  free(row);
+  free(enc);
+  free(out);
+  usb_ipp_release(ch);
+
+  if (ok) {
+    log_printf(TAG, "Test page sent cleanly (%u B in %u ms)", total_sent, millis() - t0);
+    err_msg = "Da gui trang in thu A4 600dpi sang may in!";
+  } else {
+    log_printf(TAG, "Test page USB write failed");
+    err_msg = "Loi gui du lieu USB sang may in";
+  }
+  return ok;
+}

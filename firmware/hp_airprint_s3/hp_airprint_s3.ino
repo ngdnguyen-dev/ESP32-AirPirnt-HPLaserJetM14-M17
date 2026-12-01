@@ -1,0 +1,216 @@
+// HP LaserJet Pro M14-M17 USB-to-AirPrint Bridge for ESP32-S3
+//
+// Features:
+//  - USB Host Printer Class driver on IF 0 (07/01/02, 1-way Bulk OUT + EP0 IEEE 1284 / Port Status)
+//    Completely bypasses HP M15a Full-Speed USB Bulk IN BBLEER hardware bug!
+//  - Local RFC 8010/8011 AirPrint IPP 2.0 Server on port 631 (iOS, macOS, Windows, Android, Web UI)
+//  - On-the-fly streaming image/urf & image/pwg-raster -> PJL + PWG_RASTER (sgray_8, 300/600 dpi)
+//  - Native Apple AirPrint (_universal._sub._ipp._tcp) & IPP Everywhere (_print) mDNS
+//  - Offline Svelte 5 + pdf.js Web UI (PDF/Photo Print, Files library, Crop/ID Card copy, Wi-Fi Settings & Logs)
+//  - BOOT button (GPIO 0): double-press = print A4 600dpi test page, hold 5s = reset Wi-Fi to AP mode
+
+#include <Arduino.h>
+#include <WiFi.h>
+
+#include "log_ring.h"
+#include "config_store.h"
+#include "usb_ipp.h"
+#include "ipp_probe.h"
+#include "ipp_proxy.h"
+#include "airprint_mdns.h"
+#include "web_ui.h"
+
+static const char *TAG = "MAIN";
+static constexpr int BOOT_BTN_PIN = 0;
+
+static AppConfig g_cfg;
+static bool g_ap_mode = false;
+static volatile bool g_usb_connected_evt = false;
+static volatile bool g_post_attach_pending = false;
+static volatile bool g_probe_pending = false;
+static uint32_t g_probe_next_ms = 0;
+static int g_probe_retries = 0;
+
+static uint32_t g_wifi_retry_ms = 0;
+
+static void on_usb_printer_event(bool connected) {
+  g_usb_connected_evt = connected;
+  if (connected) {
+    g_post_attach_pending = true;
+    g_probe_pending = true;
+    g_probe_retries = 2;
+    g_probe_next_ms = millis() + 200;
+  } else {
+    g_post_attach_pending = false;
+    g_probe_pending = false;
+    g_probe_retries = 0;
+    ipp_caps_init_defaults();
+  }
+}
+
+static void start_ap_setup() {
+  g_ap_mode = true;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("HP-AirPrint-Setup");
+  log_printf(TAG, "AP Setup mode started: Wi-Fi \"HP-AirPrint-Setup\" -> http://%s/",
+             WiFi.softAPIP().toString().c_str());
+  web_ui_set_ap_mode(true);
+}
+
+static bool connect_wifi_sta(uint32_t timeout_ms) {
+  if (!g_cfg.wifi_ssid[0]) return false;
+
+  log_printf(TAG, "Connecting to Wi-Fi \"%s\"...", g_cfg.wifi_ssid);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(g_cfg.hostname);
+  WiFi.setSleep(false); // Low latency for AirPrint & mDNS responsiveness!
+  WiFi.begin(g_cfg.wifi_ssid, g_cfg.wifi_pass);
+
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - t0) < timeout_ms) {
+    delay(250);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    g_ap_mode = false;
+    log_printf(TAG, "Wi-Fi connected! IP=%s RSSI=%d dBm",
+               WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    return true;
+  }
+
+  log_printf(TAG, "Wi-Fi connect timeout (status=%d)", (int)WiFi.status());
+  return false;
+}
+
+static void handle_boot_button() {
+  static bool last_low = false;
+  static uint32_t press_start = 0;
+  static uint32_t last_click = 0;
+  static bool held_handled = false;
+
+  bool low = (digitalRead(BOOT_BTN_PIN) == LOW);
+  uint32_t now = millis();
+
+  if (low && !last_low) {
+    press_start = now;
+    held_handled = false;
+  } else if (low && !held_handled && (now - press_start) >= 5000) {
+    held_handled = true;
+    log_printf(TAG, "BOOT button held 5s -> clearing Wi-Fi config and rebooting to AP setup!");
+    config_clear_wifi();
+    delay(500);
+    ESP.restart();
+  } else if (!low && last_low && !held_handled) {
+    uint32_t dur = now - press_start;
+    if (dur >= 40 && dur < 1000) {
+      if (last_click > 0 && (now - last_click) <= 600) {
+        last_click = 0;
+        log_printf(TAG, "BOOT button double-press -> sending A4 test page");
+        String msg;
+        bool ok = ipp_send_test_page(msg);
+        log_printf(TAG, "Test page result: %s (%s)", ok ? "OK" : "FAIL", msg.c_str());
+      } else {
+        last_click = now;
+      }
+    }
+  }
+  last_low = low;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(400);
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+
+  log_ring_init();
+  log_printf(TAG, "==========================================");
+  log_printf(TAG, "HP LaserJet M14-M17 AirPrint Bridge (ESP32-S3)");
+  log_printf(TAG, "Free Heap: %u bytes | PSRAM: %u bytes",
+             ESP.getFreeHeap(), ESP.getPsramSize());
+
+  config_load(&g_cfg);
+  ipp_caps_init_defaults();
+
+  // Start USB Host first so printer enumerates right away while Wi-Fi connects
+  usb_ipp_init(on_usb_printer_event);
+
+  if (connect_wifi_sta(15000)) {
+    airprint_mdns_start(g_cfg.hostname, g_cfg.printer_name);
+    web_ui_init(&g_cfg, false);
+  } else {
+    start_ap_setup();
+    web_ui_init(&g_cfg, true);
+  }
+
+  // Start local AirPrint IPP 2.0 server + streaming URF/PWG->PWG_RASTER on port 631
+  ipp_proxy_start(631, g_cfg.printer_name);
+  log_printf(TAG, "Ready! Web UI: http://%s/ | AirPrint: port 631",
+             (g_ap_mode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str());
+}
+
+void loop() {
+  web_ui_loop();
+  handle_boot_button();
+
+  // Handle post-attach USB control setup + asynchronous IPP probe
+  if (g_post_attach_pending) {
+    g_post_attach_pending = false;
+    usb_ipp_post_attach_setup();
+  }
+  if (g_probe_pending && (int32_t)(millis() - g_probe_next_ms) >= 0) {
+    if (usb_ipp_has_ipp_channels()) {
+      bool ok = ipp_probe_printer();
+      if (ok) {
+        g_probe_pending = false;
+        if (!g_ap_mode && WiFi.status() == WL_CONNECTED) {
+          airprint_mdns_update(g_cfg.hostname, g_cfg.printer_name);
+        }
+      } else if (--g_probe_retries > 0) {
+        log_printf(TAG, "Retrying IPP probe in 2.5s (%d left)...", g_probe_retries);
+        g_probe_next_ms = millis() + 2500;
+      } else {
+        log_printf(TAG, "IPP probe exhausted retries; using HP M14-M17 defaults for AirPrint");
+        g_probe_pending = false;
+        if (!g_ap_mode && WiFi.status() == WL_CONNECTED) {
+          airprint_mdns_update(g_cfg.hostname, g_cfg.printer_name);
+        }
+      }
+    } else {
+      g_probe_pending = false;
+    }
+  }
+
+  // Auto-reconnect Wi-Fi STA if router rebooted
+  if (!g_ap_mode && g_cfg.wifi_ssid[0] && WiFi.status() != WL_CONNECTED) {
+    if ((int32_t)(millis() - g_wifi_retry_ms) >= 0) {
+      g_wifi_retry_ms = millis() + 10000;
+      log_printf(TAG, "Wi-Fi lost, reconnecting...");
+      WiFi.reconnect();
+    }
+  }
+
+  // If in AP fallback with saved credentials and STA eventually connects, promote to STA + start mDNS
+  if (g_ap_mode && g_cfg.wifi_ssid[0] && WiFi.status() == WL_CONNECTED) {
+    log_printf(TAG, "Wi-Fi STA recovered! IP=%s", WiFi.localIP().toString().c_str());
+    g_ap_mode = false;
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    web_ui_set_ap_mode(false);
+    airprint_mdns_start(g_cfg.hostname, g_cfg.printer_name);
+  }
+
+  // Optional serial shortcuts for quick bench testing: 't' = print A4 test page
+  if (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == 't' || c == 'T') {
+      log_printf(TAG, "Serial 't' -> sending A4 600dpi PWG_RASTER test page");
+      String msg;
+      bool ok = ipp_send_test_page(msg);
+      ipp_proxy_record_job("Test Page (Serial)", "ESP32", ok, 0, ok ? 1 : 0);
+      log_printf(TAG, "Test page result: %s (%s)", ok ? "OK" : "FAIL", msg.c_str());
+    }
+  }
+
+  delay(5);
+}
