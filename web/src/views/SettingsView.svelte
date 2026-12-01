@@ -9,6 +9,8 @@
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import Terminal from '@lucide/svelte/icons/terminal';
   import Usb from '@lucide/svelte/icons/usb';
+  import Sparkles from '@lucide/svelte/icons/sparkles';
+  import Zap from '@lucide/svelte/icons/zap';
   import { device, refresh } from '../lib/device.svelte';
   import { formatSize } from '../lib/files.svelte';
   import { toast } from '../lib/ui.svelte';
@@ -28,6 +30,31 @@
   let saving = $state(false);
   let nets = $state<ScanNet[]>([]);
 
+  // RGB LED state
+  let rgbMode = $state('status');
+  let rgbBri = $state(25);
+  let rgbColor = $state('#008cff');
+  let rgbPin = $state(48);
+  let rgbInited = $state(false);
+  let rgbTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const RGB_MODES = [
+    { id: 'status', label: 'Status' },
+    { id: 'solid', label: 'Solid' },
+    { id: 'breathe', label: 'Breathe' },
+    { id: 'rainbow', label: 'Rainbow' },
+    { id: 'off', label: 'Off' },
+  ] as const;
+
+  const RGB_PRESETS = [
+    { hex: '#008cff', title: 'Cyan Blue' },
+    { hex: '#00dc41', title: 'Emerald Green' },
+    { hex: '#a855f7', title: 'Purple' },
+    { hex: '#ffd28a', title: 'Warm White' },
+    { hex: '#ff3b82', title: 'Pink' },
+    { hex: '#ff2a1f', title: 'Red' },
+  ] as const;
+
   let logs = $state('');
   let logsEl: HTMLPreElement;
   let autoLog = $state(true);
@@ -41,7 +68,55 @@
       host = ex.cfg.hostname || 'hp-airprint';
       inited = true;
     }
+    if (ex?.rgb && !rgbInited) {
+      rgbMode = ex.rgb.mode || 'status';
+      rgbBri = ex.rgb.brightness ?? 25;
+      rgbColor = ex.rgb.color || '#008cff';
+      rgbPin = ex.rgb.pin ?? 48;
+      rgbInited = true;
+    }
   });
+
+  async function pushRgb(save: boolean, notify = false) {
+    try {
+      const body = new URLSearchParams({
+        mode: rgbMode,
+        brightness: String(rgbBri),
+        color: rgbColor,
+        pin: String(rgbPin),
+        save: save ? '1' : '0',
+      });
+      const r = await fetch('/api/rgb', { method: 'POST', body });
+      const js = await r.json();
+      if (!r.ok || !js.ok) throw new Error(js.message || `HTTP ${r.status}`);
+      if (notify) toast('RGB LED saved', 'ok');
+    } catch (e) {
+      if (notify) toast(`RGB error: ${(e as Error).message}`, 'error');
+    }
+  }
+
+  function previewRgbDebounced() {
+    clearTimeout(rgbTimer);
+    rgbTimer = setTimeout(() => pushRgb(false, false), 60);
+  }
+
+  function setRgbMode(m: string) {
+    rgbMode = m;
+    pushRgb(true, false);
+  }
+
+  function pickPreset(hex: string) {
+    rgbColor = hex;
+    if (rgbMode === 'status' || rgbMode === 'off' || rgbMode === 'rainbow') {
+      rgbMode = 'solid';
+    }
+    pushRgb(true, false);
+  }
+
+  function setRgbPin(p: number) {
+    rgbPin = p;
+    pushRgb(true, true);
+  }
 
   async function scanWifi() {
     scanning = true;
@@ -113,7 +188,10 @@
     const id = setInterval(() => {
       if (autoLog) loadLogs();
     }, 2500);
-    return () => clearInterval(id);
+    return () => {
+      clearInterval(id);
+      clearTimeout(rgbTimer);
+    };
   });
 </script>
 
@@ -188,17 +266,17 @@
 
   <section class="card card-pad">
     <div class="row wrap head">
-      <h2 class="grow"><Usb size={18} /> USB &amp; IPP-over-USB Diagnostics</h2>
+      <h2 class="grow"><Usb size={18} /> USB &amp; AirPrint Diagnostics</h2>
     </div>
     {#if ex}
       <dl class="specs">
         <div><dt>USB Device</dt><dd>{ex.usb.connected ? `${ex.usb.vid_pid} · ${ex.usb.product || 'Unknown'}` : 'Not connected'}</dd></div>
         <div><dt>Serial</dt><dd>{ex.usb.serial || '—'}</dd></div>
-        <div><dt>IPP-over-USB</dt><dd>{ex.usb.ipp_channels} channel(s) {ex.usb.interfaces ? `(${ex.usb.interfaces})` : ''}</dd></div>
+        <div><dt>USB Channel</dt><dd>{ex.usb.ipp_channels} channel(s) {ex.usb.interfaces ? `(${ex.usb.interfaces})` : ''}</dd></div>
         <div><dt>URF / DPI</dt><dd>{ex.ipp.urf || '—'} ({ex.ipp.preferred_dpi} dpi)</dd></div>
         <div><dt>PDLs</dt><dd class="wrap-all">{ex.ipp.pdl || '—'}</dd></div>
         <div><dt>UUID</dt><dd class="wrap-all">{ex.ipp.uuid || '—'}</dd></div>
-        <div><dt>Proxy traffic</dt><dd>{ex.proxy.print_requests} print jobs · {formatSize(ex.proxy.bytes_sent)} · {ex.proxy.total_requests} HTTP req ({ex.proxy.errors} err)</dd></div>
+        <div><dt>Print traffic</dt><dd>{ex.proxy.print_requests} print jobs · {formatSize(ex.proxy.bytes_sent)} · {ex.proxy.total_requests} IPP req ({ex.proxy.errors} err)</dd></div>
         <div><dt>ESP32-S3 System</dt><dd>Free RAM {Math.round(ex.sys.free_heap / 1024)} KB · Uptime {Math.floor(ex.sys.uptime_s / 60)}m {ex.sys.uptime_s % 60}s</dd></div>
       </dl>
       {#if ex.usb.ieee1284}
@@ -209,8 +287,8 @@
     {/if}
 
     <div class="row wrap" style="margin-top:16px">
-      <button class="btn" onclick={() => postAction('/api/probe', 'Re-probe IPP')}>
-        <RefreshCw size={16} /> Re-probe IPP
+      <button class="btn" onclick={() => postAction('/api/probe', 'Re-probe USB')}>
+        <RefreshCw size={16} /> Re-probe USB
       </button>
       <button class="btn" onclick={() => postAction('/api/usbreset', 'USB Soft Reset')}>
         <RotateCcw size={16} /> USB Soft Reset
@@ -219,6 +297,94 @@
         <Power size={16} /> Reboot ESP32
       </button>
     </div>
+  </section>
+
+  <section class="card card-pad full">
+    <div class="row wrap head">
+      <h2 class="grow"><Sparkles size={18} /> Onboard RGB LED</h2>
+      <button class="btn" onclick={() => postAction('/api/identify', 'Identify LED')}>
+        <Zap size={15} /> Flash Identify
+      </button>
+    </div>
+
+    <div class="rgb-layout">
+      <div class="field">
+        <span class="label">LED Mode</span>
+        <div class="pills">
+          {#each RGB_MODES as m}
+            <button
+              type="button"
+              class="pill"
+              class:on={rgbMode === m.id}
+              onclick={() => setRgbMode(m.id)}
+            >{m.label}</button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="row">
+          <span class="label grow">Brightness</span>
+          <span class="small muted"><b>{rgbBri}%</b></span>
+        </div>
+        <input
+          class="slider"
+          type="range"
+          min="0"
+          max="100"
+          step="1"
+          bind:value={rgbBri}
+          oninput={previewRgbDebounced}
+          onchange={() => pushRgb(true, false)}
+        />
+      </div>
+
+      <div class="field">
+        <span class="label">Color (Solid / Breathe)</span>
+        <div class="row wrap" style="gap:8px">
+          <input
+            class="color-pick"
+            type="color"
+            bind:value={rgbColor}
+            oninput={() => {
+              if (rgbMode !== 'solid' && rgbMode !== 'breathe') rgbMode = 'solid';
+              previewRgbDebounced();
+            }}
+            onchange={() => pushRgb(true, false)}
+          />
+          {#each RGB_PRESETS as c}
+            <button
+              type="button"
+              class="swatch"
+              class:on={rgbColor.toLowerCase() === c.hex && (rgbMode === 'solid' || rgbMode === 'breathe')}
+              style="background:{c.hex}"
+              title={c.title}
+              aria-label={c.title}
+              onclick={() => pickPreset(c.hex)}
+            ></button>
+          {/each}
+          <code class="small">{rgbColor.toUpperCase()}</code>
+        </div>
+      </div>
+
+      <div class="field">
+        <span class="label">ESP32-S3 RGB Pin</span>
+        <div class="pills">
+          <button type="button" class="pill" class:on={rgbPin === 48} onclick={() => setRgbPin(48)}>GPIO 48 (Default)</button>
+          <button type="button" class="pill" class:on={rgbPin === 38} onclick={() => setRgbPin(38)}>GPIO 38 (v1.1)</button>
+        </div>
+      </div>
+    </div>
+
+    {#if rgbMode === 'status'}
+      <div class="legend small muted">
+        <span><i class="dot" style="background:#00dc41"></i> Ready</span>
+        <span><i class="dot" style="background:#00b4ff"></i> Printing</span>
+        <span><i class="dot" style="background:#ff8c00"></i> USB Unplugged</span>
+        <span><i class="dot" style="background:#a028ff"></i> AP Setup</span>
+        <span><i class="dot" style="background:#ff2000"></i> Out of Paper / Error</span>
+      </div>
+    {/if}
   </section>
 
   <section class="card card-pad full">
@@ -289,6 +455,80 @@
     display: grid;
     gap: 12px;
   }
+  .rgb-layout {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px 20px;
+    align-items: start;
+  }
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pill {
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 0.85rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .pill:hover {
+    border-color: var(--accent);
+  }
+  .pill.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .slider {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .color-pick {
+    width: 36px;
+    height: 30px;
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    cursor: pointer;
+  }
+  .swatch {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2);
+    cursor: pointer;
+  }
+  .swatch.on {
+    border-color: var(--text);
+    transform: scale(1.12);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dot {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
+  }
   .specs {
     display: grid;
     gap: 8px;
@@ -333,7 +573,8 @@
     word-break: break-word;
   }
   @media (max-width: 900px) {
-    .grid {
+    .grid,
+    .rgb-layout {
       grid-template-columns: 1fr;
     }
     .specs > div {

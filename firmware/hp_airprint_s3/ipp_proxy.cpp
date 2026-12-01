@@ -3,6 +3,7 @@
 #include "ipp_probe.h"
 #include "urf_to_pwg.h"
 #include "config_store.h"
+#include "rgb_led.h"
 #include "log_ring.h"
 
 #include <WiFi.h>
@@ -1075,9 +1076,10 @@ static void handle_client_connection(int fd) {
       resp.begin(req.ver_maj, req.ver_min, ok ? 0x0000 : 0x0406, req.req_id);
       resp.end();
     } else if (req.op_id == 0x003C) {
-      // Identify-Printer
+      // Identify-Printer -> flash onboard RGB LED!
       br.drain();
-      log_printf(TAG, "Identify-Printer requested");
+      log_printf(TAG, "Identify-Printer requested -> flashing RGB LED");
+      rgb_led_identify(2600);
       resp.begin(req.ver_maj, req.ver_min, 0x0000, req.req_id);
       resp.end();
     } else {

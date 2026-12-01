@@ -163,6 +163,8 @@ Advertises on port `631`:
 | `/api/state` | `GET` | Live printer status, USB descriptors, EP0 port status, active/recent jobs, Wi-Fi info, heap & uptime |
 | `/api/scan` | `GET` | Scan nearby 2.4 GHz Wi-Fi networks |
 | `/api/config` | `POST` | Save Wi-Fi SSID/password, AirPrint name, and `.local` hostname to NVS Flash & reboot |
+| `/api/rgb` | `POST` | Live-update & save onboard WS2812 RGB LED settings (`mode`, `brightness`, `color`, `pin`, `save`) |
+| `/api/identify` | `POST` | Trigger bright white Identify flash on the onboard RGB LED |
 | `/api/probe` | `POST` | Re-read IEEE 1284 ID + EP0 USB port status & refresh mDNS |
 | `/api/testprint` | `POST` | Print a crisp low-toner A4 600 dpi `PWG_RASTER` test page directly over `IF 0` |
 | `/api/usbreset` | `POST` | Send USB Printer Class `SOFT_RESET` over EP0 |

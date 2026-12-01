@@ -4,6 +4,7 @@
 #include "ipp_probe.h"
 #include "ipp_proxy.h"
 #include "airprint_mdns.h"
+#include "rgb_led.h"
 #include "log_ring.h"
 
 #include <WiFi.h>
@@ -200,6 +201,16 @@ static void handle_state() {
   j += "\"hostname\":\"" + json_escape(s_cfg ? s_cfg->hostname : "") + "\"";
   j += "},";
 
+  char hex_col[10];
+  snprintf(hex_col, sizeof(hex_col), "#%02x%02x%02x",
+           s_cfg ? s_cfg->rgb_r : 0, s_cfg ? s_cfg->rgb_g : 140, s_cfg ? s_cfg->rgb_b : 255);
+  j += "\"rgb\":{";
+  j += "\"mode\":\"" + String(rgb_mode_to_str(s_cfg ? s_cfg->rgb_mode : RGB_STATUS)) + "\",";
+  j += "\"brightness\":" + String(s_cfg ? s_cfg->rgb_brightness : 25) + ",";
+  j += "\"color\":\"" + String(hex_col) + "\",";
+  j += "\"pin\":" + String(s_cfg ? s_cfg->rgb_pin : 48);
+  j += "},";
+
   j += "\"sys\":{";
   j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
   j += "\"uptime_s\":" + String(millis() / 1000UL);
@@ -286,6 +297,54 @@ static void handle_usbreset() {
   s_srv.send(200, "application/json", resp);
 }
 
+static void handle_rgb() {
+  if (!s_cfg) {
+    s_srv.send(500, "application/json", "{\"ok\":false,\"message\":\"No config\"}");
+    return;
+  }
+  if (s_srv.hasArg("mode")) {
+    s_cfg->rgb_mode = rgb_mode_from_str(s_srv.arg("mode").c_str());
+  }
+  if (s_srv.hasArg("brightness")) {
+    int b = s_srv.arg("brightness").toInt();
+    if (b < 0) b = 0;
+    if (b > 100) b = 100;
+    s_cfg->rgb_brightness = (uint8_t)b;
+  }
+  if (s_srv.hasArg("color")) {
+    String c = s_srv.arg("color");
+    c.trim();
+    if (c.startsWith("#")) c = c.substring(1);
+    if (c.length() == 6) {
+      unsigned long v = strtoul(c.c_str(), nullptr, 16);
+      s_cfg->rgb_r = (uint8_t)((v >> 16) & 0xFF);
+      s_cfg->rgb_g = (uint8_t)((v >> 8) & 0xFF);
+      s_cfg->rgb_b = (uint8_t)(v & 0xFF);
+    }
+  }
+  if (s_srv.hasArg("pin")) {
+    int p = s_srv.arg("pin").toInt();
+    if (p >= 1 && p <= 48) s_cfg->rgb_pin = (uint8_t)p;
+  }
+
+  rgb_led_apply_config(s_cfg);
+
+  bool persist = !(s_srv.hasArg("save") && s_srv.arg("save") == "0");
+  if (persist) {
+    config_save(s_cfg);
+    log_printf(TAG, "RGB saved: mode=%s bri=%u%% color=#%02x%02x%02x pin=GPIO%u",
+               rgb_mode_to_str(s_cfg->rgb_mode), s_cfg->rgb_brightness,
+               s_cfg->rgb_r, s_cfg->rgb_g, s_cfg->rgb_b, s_cfg->rgb_pin);
+  }
+  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Da cap nhat den RGB!\"}");
+}
+
+static void handle_identify() {
+  rgb_led_identify(2600);
+  log_printf(TAG, "RGB Identify flash triggered from Web UI");
+  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Dang nhay den RGB!\"}");
+}
+
 static void handle_reboot() {
   s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Dang khoi dong lai ESP32-S3...\"}");
   s_reboot_pending = true;
@@ -331,6 +390,8 @@ void web_ui_init(AppConfig *cfg, bool ap_mode) {
   s_srv.on("/api/status", HTTP_GET, handle_state);
   s_srv.on("/api/scan", HTTP_GET, handle_scan);
   s_srv.on("/api/config", HTTP_POST, handle_config);
+  s_srv.on("/api/rgb", HTTP_POST, handle_rgb);
+  s_srv.on("/api/identify", HTTP_POST, handle_identify);
   s_srv.on("/api/probe", HTTP_POST, handle_probe);
   s_srv.on("/api/testprint", HTTP_POST, handle_testprint);
   s_srv.on("/api/usbreset", HTTP_POST, handle_usbreset);

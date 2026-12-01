@@ -70,6 +70,12 @@ export interface ExtraState {
     printer_name: string;
     hostname: string;
   };
+  rgb?: {
+    mode: string;
+    brightness: number;
+    color: string;
+    pin: number;
+  };
   sys: {
     free_heap: number;
     uptime_s: number;
@@ -101,6 +107,7 @@ function apply(js: { printer?: PrinterState } & Partial<ExtraState>) {
       proxy: js.proxy,
       net: js.net,
       cfg: js.cfg,
+      rgb: js.rgb,
       sys: js.sys,
     };
   }

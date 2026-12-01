@@ -22,7 +22,7 @@
   - **Printer:** Xem trạng thái máy in thời gian thực (Ready / Printing / Hết giấy / Lỗi), in thử trang A4 600 dpi, theo dõi và hủy lệnh in đang chạy.
   - **Files:** Thư viện lưu trữ PDF & ảnh cục bộ trên trình duyệt (IndexedDB), in nhanh chỉ với 1 chạm.
   - **Process (Chỉnh sửa & Photocopy 2 mặt CCCD/CMND):** Chụp/chọn ảnh, tự căn góc & cắt viền tài liệu (perspective crop), xoay, lọc trắng đen/tăng tương phản, **ghép 2 mặt thẻ CCCD/GPLX lên 1 mặt giấy A4**, xuất PDF hoặc in thẳng.
-  - **Settings:** Quét & cấu hình Wi-Fi 2.4 GHz (Captive Portal `HP-AirPrint-Setup`), đổi tên AirPrint & hostname `.local`, xem thông số USB / IEEE 1284 / IPP và **Live Logs** ngay trên trình duyệt.
+  - **Settings:** Quét & cấu hình Wi-Fi 2.4 GHz (Captive Portal `HP-AirPrint-Setup`), đổi tên AirPrint & hostname `.local`, **điều khiển đèn LED RGB trên mạch (Status / Solid / Breathe / Rainbow / Off, độ sáng, chọn màu, chọn chân GPIO 48/38 & nháy Identify)**, xem thông số USB / IEEE 1284 / IPP và **Live Logs** ngay trên trình duyệt.
 - **Tiện ích nút cứng `BOOT` (GPIO 0):**
   - Nhấn đúp (`2 lần` trong 0.6s): In ngay 1 trang test A4 600 dpi.
   - Nhấn giữ `5 giây`: Xóa cấu hình Wi-Fi và khởi động lại vào chế độ cài đặt AP (`HP-AirPrint-Setup`).
@@ -130,7 +130,8 @@ ESP32-AirPirnt-HPLaserJetM15a/
 │       ├── airprint_mdns.*    # Quảng bá Bonjour / AirPrint / IPP Everywhere mDNS
 │       ├── web_ui.h/.cpp      # HTTP Server (port 80), Captive Portal & REST /api/*
 │       ├── web_assets.h/.cpp  # Web UI Svelte 5 + pdf.js đã nén gzip (~589 KB PROGMEM)
-│       ├── config_store.*     # Lưu cấu hình Wi-Fi / tên máy in vào NVS Flash
+│       ├── config_store.*     # Lưu cấu hình Wi-Fi / tên máy in / LED RGB vào NVS Flash
+│       ├── rgb_led.h/.cpp     # Điều khiển LED RGB WS2812 (RMT phần cứng, Status/Solid/Breathe/Rainbow/Identify)
 │       ├── log_ring.h/.cpp    # Bộ đệm log vòng cho Live Logs trên Web UI
 │       └── flash.ps1          # Script PowerShell tự build & nạp nhanh trên Windows
 ├── web/                       # Mã nguồn giao diện Web UI (Svelte 5 + Vite + pdf.js)

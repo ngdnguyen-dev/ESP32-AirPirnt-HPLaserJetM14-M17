@@ -19,6 +19,7 @@
 #include "ipp_proxy.h"
 #include "airprint_mdns.h"
 #include "web_ui.h"
+#include "rgb_led.h"
 
 static const char *TAG = "MAIN";
 static constexpr int BOOT_BTN_PIN = 0;
@@ -68,7 +69,8 @@ static bool connect_wifi_sta(uint32_t timeout_ms) {
 
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - t0) < timeout_ms) {
-    delay(250);
+    rgb_led_loop(false, false, usb_ipp_has_ipp_channels(), false, false);
+    delay(40);
   }
 
   if (WiFi.status() == WL_CONNECTED) {
@@ -129,6 +131,7 @@ void setup() {
              ESP.getFreeHeap(), ESP.getPsramSize());
 
   config_load(&g_cfg);
+  rgb_led_init(&g_cfg);
   ipp_caps_init_defaults();
 
   // Start USB Host first so printer enumerates right away while Wi-Fi connects
@@ -198,6 +201,17 @@ void loop() {
     WiFi.setSleep(false);
     web_ui_set_ap_mode(false);
     airprint_mdns_start(g_cfg.hostname, g_cfg.printer_name);
+  }
+
+  // Update onboard WS2812 RGB LED based on live status or user mode
+  {
+    ProxyStats ps;
+    ipp_proxy_get_stats(&ps);
+    UsbPrinterInfo ui;
+    usb_ipp_get_info(&ui);
+    bool usb_ok = ui.has_raw_printer;
+    bool err = usb_ok && ((ui.port_status & 0x20) != 0 || (ui.port_status & 0x08) == 0);
+    rgb_led_loop(g_ap_mode, WiFi.status() == WL_CONNECTED, usb_ok, ps.active_job_id != 0, err);
   }
 
   // Optional serial shortcuts for quick bench testing: 't' = print A4 test page

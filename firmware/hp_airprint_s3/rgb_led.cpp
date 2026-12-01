@@ -1,0 +1,196 @@
+#include "rgb_led.h"
+#include "log_ring.h"
+
+#include <Arduino.h>
+#include <string.h>
+#include <strings.h>
+
+static const char *TAG = "RGB";
+
+static uint8_t s_mode = RGB_STATUS;
+static uint8_t s_bri = 25;
+static uint8_t s_r = 0;
+static uint8_t s_g = 140;
+static uint8_t s_b = 255;
+static uint8_t s_pin = 48;
+
+static uint8_t s_last_r = 255;
+static uint8_t s_last_g = 255;
+static uint8_t s_last_b = 255;
+static bool s_force_write = true;
+static uint32_t s_last_tick_ms = 0;
+static volatile uint32_t s_identify_until_ms = 0;
+
+static void write_raw(uint8_t pin, uint8_t r, uint8_t g, uint8_t b) {
+  if (!s_force_write && r == s_last_r && g == s_last_g && b == s_last_b) {
+    return;
+  }
+  s_last_r = r;
+  s_last_g = g;
+  s_last_b = b;
+  s_force_write = false;
+  rgbLedWrite(pin, r, g, b);
+}
+
+static uint8_t scale_chan(uint8_t val, uint8_t bri_pct) {
+  if (val == 0 || bri_pct == 0) return 0;
+  uint32_t v = ((uint32_t)val * (uint32_t)bri_pct + 50u) / 100u;
+  if (v == 0) v = 1; // keep dimly visible at low brightness (1..10%)
+  if (v > 255u) v = 255u;
+  return (uint8_t)v;
+}
+
+// Triangle wave 0..255 with given period in ms
+static uint8_t tri_wave(uint32_t now_ms, uint32_t period_ms) {
+  uint32_t phase = now_ms % period_ms;
+  uint32_t half = period_ms / 2u;
+  if (phase < half) {
+    return (uint8_t)((phase * 255u) / half);
+  }
+  return (uint8_t)(((period_ms - phase) * 255u) / half);
+}
+
+// Smooth HSV (h = 0..359) to RGB (full saturation & value)
+static void hue_to_rgb(uint16_t h, uint8_t &r, uint8_t &g, uint8_t &b) {
+  h %= 360u;
+  uint16_t region = h / 60u;
+  uint8_t rem = (uint8_t)(((h % 60u) * 255u) / 60u);
+  switch (region) {
+    case 0: r = 255; g = rem; b = 0; break;
+    case 1: r = (uint8_t)(255 - rem); g = 255; b = 0; break;
+    case 2: r = 0; g = 255; b = rem; break;
+    case 3: r = 0; g = (uint8_t)(255 - rem); b = 255; break;
+    case 4: r = rem; g = 0; b = 255; break;
+    default: r = 255; g = 0; b = (uint8_t)(255 - rem); break;
+  }
+}
+
+void rgb_led_init(const AppConfig *cfg) {
+  rgb_led_apply_config(cfg);
+  log_printf(TAG, "RGB LED initialized on GPIO %u (mode=%s, bri=%u%%)",
+             s_pin, rgb_mode_to_str(s_mode), s_bri);
+}
+
+void rgb_led_apply_config(const AppConfig *cfg) {
+  if (!cfg) return;
+  uint8_t new_pin = (cfg->rgb_pin > 0 && cfg->rgb_pin <= 48) ? cfg->rgb_pin : 48;
+  if (new_pin != s_pin) {
+    // Turn off LED on previous GPIO before switching
+    rgbLedWrite(s_pin, 0, 0, 0);
+    s_pin = new_pin;
+  }
+  s_mode = cfg->rgb_mode <= RGB_BREATHE ? cfg->rgb_mode : RGB_STATUS;
+  s_bri = cfg->rgb_brightness <= 100 ? cfg->rgb_brightness : 100;
+  s_r = cfg->rgb_r;
+  s_g = cfg->rgb_g;
+  s_b = cfg->rgb_b;
+  s_force_write = true;
+}
+
+void rgb_led_identify(uint32_t duration_ms) {
+  s_identify_until_ms = millis() + duration_ms;
+  s_force_write = true;
+}
+
+void rgb_led_loop(bool ap_mode, bool wifi_ok, bool usb_ok, bool printing, bool error_state) {
+  uint32_t now = millis();
+  if (!s_force_write && (now - s_last_tick_ms) < 33) {
+    return; // ~30 FPS cap
+  }
+  s_last_tick_ms = now;
+
+  // Priority 1: Identify-Printer flash overrides any mode (including Off)
+  uint32_t id_until = s_identify_until_ms;
+  if (id_until != 0 && (int32_t)(id_until - now) > 0) {
+    bool on = ((now / 120u) & 1u) == 0;
+    uint8_t v = on ? scale_chan(255, s_bri > 35 ? s_bri : 45) : 0;
+    write_raw(s_pin, v, v, v);
+    return;
+  }
+  if (id_until != 0) {
+    s_identify_until_ms = 0;
+    s_force_write = true;
+  }
+
+  uint8_t r = 0, g = 0, b = 0;
+  uint8_t bri = s_bri;
+
+  if (s_mode == RGB_OFF || bri == 0) {
+    write_raw(s_pin, 0, 0, 0);
+    return;
+  } else if (s_mode == RGB_SOLID) {
+    r = s_r; g = s_g; b = s_b;
+  } else if (s_mode == RGB_BREATHE) {
+    uint8_t w = tri_wave(now, 2600);
+    // Floor at 12% so it breathes smoothly without snapping off
+    uint16_t f = 30u + ((uint16_t)w * 225u) / 255u;
+    r = (uint8_t)(((uint16_t)s_r * f) / 255u);
+    g = (uint8_t)(((uint16_t)s_g * f) / 255u);
+    b = (uint8_t)(((uint16_t)s_b * f) / 255u);
+  } else if (s_mode == RGB_RAINBOW) {
+    uint16_t hue = (uint16_t)((now / 18u) % 360u);
+    hue_to_rgb(hue, r, g, b);
+  } else {
+    // RGB_STATUS: live printer & Wi-Fi indicator
+    if (printing) {
+      // Fast cyan/blue pulse while actively streaming a print job
+      uint8_t w = tri_wave(now, 700);
+      uint16_t f = 60u + ((uint16_t)w * 195u) / 255u;
+      r = 0;
+      g = (uint8_t)((180u * f) / 255u);
+      b = (uint8_t)((255u * f) / 255u);
+    } else if (error_state) {
+      // Red alert blink (out of paper / printer error)
+      bool on = ((now / 350u) & 1u) == 0;
+      r = on ? 255 : 0;
+      g = on ? 16 : 0;
+      b = 0;
+    } else if (ap_mode) {
+      // Slow purple breathing in AP Setup mode (HP-AirPrint-Setup)
+      uint8_t w = tri_wave(now, 2400);
+      uint16_t f = 35u + ((uint16_t)w * 220u) / 255u;
+      r = (uint8_t)((160u * f) / 255u);
+      g = (uint8_t)((30u * f) / 255u);
+      b = (uint8_t)((255u * f) / 255u);
+    } else if (!wifi_ok) {
+      // Yellow blink while connecting/reconnecting to Wi-Fi
+      bool on = ((now / 450u) & 1u) == 0;
+      r = on ? 255 : 0;
+      g = on ? 180 : 0;
+      b = 0;
+    } else if (!usb_ok) {
+      // Warm amber slow breathe when Wi-Fi OK but USB printer not attached
+      uint8_t w = tri_wave(now, 3000);
+      uint16_t f = 50u + ((uint16_t)w * 205u) / 255u;
+      r = (uint8_t)((255u * f) / 255u);
+      g = (uint8_t)((120u * f) / 255u);
+      b = 0;
+    } else {
+      // Ready! Calm steady emerald green
+      r = 0;
+      g = 220;
+      b = 65;
+    }
+  }
+
+  write_raw(s_pin, scale_chan(r, bri), scale_chan(g, bri), scale_chan(b, bri));
+}
+
+const char *rgb_mode_to_str(uint8_t mode) {
+  switch (mode) {
+    case RGB_OFF: return "off";
+    case RGB_SOLID: return "solid";
+    case RGB_RAINBOW: return "rainbow";
+    case RGB_BREATHE: return "breathe";
+    default: return "status";
+  }
+}
+
+uint8_t rgb_mode_from_str(const char *s) {
+  if (!s) return RGB_STATUS;
+  if (strcasecmp(s, "off") == 0) return RGB_OFF;
+  if (strcasecmp(s, "solid") == 0) return RGB_SOLID;
+  if (strcasecmp(s, "rainbow") == 0) return RGB_RAINBOW;
+  if (strcasecmp(s, "breathe") == 0) return RGB_BREATHE;
+  return RGB_STATUS;
+}
