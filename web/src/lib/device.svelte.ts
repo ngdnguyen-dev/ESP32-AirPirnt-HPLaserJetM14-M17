@@ -84,6 +84,14 @@ export interface ExtraState {
       error: string;
     };
   };
+  toner?: {
+    page_count: number;
+    calibrated: boolean;
+    level: number;
+    remaining: number;
+    yield: number;
+    base_page: number;
+  };
   sys: {
     free_heap: number;
     uptime_s: number;
@@ -116,6 +124,7 @@ function apply(js: { printer?: PrinterState } & Partial<ExtraState>) {
       net: js.net,
       cfg: js.cfg,
       rgb: js.rgb,
+      toner: js.toner,
       sys: js.sys,
     };
   }

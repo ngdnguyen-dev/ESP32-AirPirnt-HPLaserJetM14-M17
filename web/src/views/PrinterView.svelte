@@ -5,16 +5,61 @@
   import FileText from '@lucide/svelte/icons/file-text';
   import CircleStop from '@lucide/svelte/icons/circle-stop';
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import { device, refresh, type Job, type Supply } from '../lib/device.svelte';
   import { cancelJob, statusOk, statusText } from '../lib/ipp';
   import { addFile, formatSize, isSupported } from '../lib/files.svelte';
   import { openPrint, pickFiles, toast } from '../lib/ui.svelte';
-  import { pluralPages, t } from '../lib/i18n.svelte';
+  import { i18n, pluralPages, t } from '../lib/i18n.svelte';
 
   const p = $derived(device.printer);
+  const tn = $derived(device.extra?.toner);
   const active = $derived(p?.jobs.find((j) => j.id === p.active && (j.state === 'processing' || j.state === 'pending')));
   let input: HTMLInputElement;
   let testing = $state(false);
+  let editingToner = $state(false);
+  let tonerPct = $state(100);
+  let tonerYield = $state(1000);
+  let tonerBusy = $state(false);
+
+  function openTonerEditor() {
+    editingToner = !editingToner;
+    if (editingToner && tn) {
+      tonerPct = tn.level >= 0 ? tn.level : 100;
+      tonerYield = tn.yield || 1000;
+    }
+  }
+
+  async function saveToner(action: 'set' | 'refill' | 'refresh') {
+    tonerBusy = true;
+    try {
+      const body = new URLSearchParams(
+        action === 'refresh'
+          ? { action: 'refresh' }
+          : action === 'refill'
+            ? { action: 'refill', yield: String(tonerYield) }
+            : { percent: String(tonerPct), yield: String(tonerYield) },
+      );
+      const r = await fetch('/api/toner', { method: 'POST', body });
+      const js = await r.json();
+      if (!r.ok || !js.ok) throw new Error(js.message || `HTTP ${r.status}`);
+      toast(action === 'refresh' ? t('pr_toner_refreshed') : t('pr_toner_saved'), 'ok');
+      if (action !== 'refresh') editingToner = false;
+      await refresh();
+    } catch (e) {
+      toast(`${t('pr_toner_err')}: ${(e as Error).message}`, 'error');
+    } finally {
+      tonerBusy = false;
+    }
+  }
+
+  function tonerBarColor(lvl: number): string {
+    if (lvl <= 10) return 'var(--err)';
+    if (lvl <= 20) return 'var(--warn)';
+    return '#111827';
+  }
 
   function localizedMsg(msg: string): string {
     if (msg === 'Ready') return t('st_ready');
@@ -167,21 +212,78 @@
   {/if}
 
   <section class="card card-pad">
-    <h2>{t('pr_toner')}</h2>
+    <div class="row wrap" style="margin-bottom:12px;gap:8px">
+      <h2 class="grow" style="margin:0">{t('pr_toner')}</h2>
+      {#if p?.connected}
+        <button class="icon-btn" onclick={() => saveToner('refresh')} disabled={tonerBusy} title={t('st_refresh')} aria-label={t('st_refresh')}>
+          <RefreshCw size={16} class={tonerBusy ? 'spin' : ''} />
+        </button>
+        <button class="btn ghost small" onclick={openTonerEditor}>
+          <SlidersHorizontal size={14} /> {t('pr_toner_calibrate')}
+        </button>
+      {/if}
+    </div>
+
+    {#if p?.connected && tn && tn.page_count >= 0}
+      <div class="row small muted" style="margin-bottom:10px">
+        <span class="grow">{t('pr_toner_lifetime')}</span>
+        <b>{tn.page_count.toLocaleString(i18n.lang === 'vi' ? 'vi-VN' : 'en-US')} {t('unit_pages')}</b>
+      </div>
+    {/if}
+
     {#if p?.supplies.length}
       <div class="inks">
         {#each p.supplies as s}
           <div class="ink">
-            <div class="row"><span class="grow">{s.name}</span><b>{s.level >= 0 ? s.level + '%' : t('pr_toner_unknown')}</b></div>
+            <div class="row">
+              <span class="grow">{s.name.includes('CF248A') ? t('pr_toner_black_name') : s.name}</span>
+              <b>{s.level >= 0 ? s.level + '%' : t('pr_toner_unknown')}</b>
+            </div>
             <div class="bar">
-              <div style:width={(s.level >= 0 ? s.level : 0) + '%'} style:background={inkColor(s)}></div>
+              <div
+                style:width={(s.level >= 0 ? s.level : 0) + '%'}
+                style:background={s.level >= 0 ? tonerBarColor(s.level) : inkColor(s)}
+              ></div>
             </div>
           </div>
         {/each}
       </div>
+      {#if tn && tn.calibrated && tn.remaining >= 0}
+        <p class="small" style="margin-bottom:6px">
+          <b>{t('pr_toner_remaining', { rem: tn.remaining, yield: tn.yield })}</b>
+        </p>
+      {/if}
       <p class="muted small">{t('pr_toner_refill_note')}</p>
     {:else}
-      <p class="muted">{p?.connected ? t('pr_toner_not_reported') : t('pr_no_printer_connected')}</p>
+      <p class="muted small">{p?.connected ? t('pr_toner_not_reported') : t('pr_no_printer_connected')}</p>
+    {/if}
+
+    {#if editingToner && p?.connected}
+      <div class="toner-edit">
+        <button class="btn primary" onclick={() => saveToner('refill')} disabled={tonerBusy}>
+          <RotateCcw size={15} /> {t('pr_toner_refill_btn')}
+        </button>
+        <div class="field">
+          <div class="row small">
+            <span class="label grow">{t('pr_toner_cur_pct')}</span>
+            <b>{tonerPct}%</b>
+          </div>
+          <input class="slider" type="range" min="0" max="100" step="1" bind:value={tonerPct} />
+        </div>
+        <div class="field">
+          <span class="label">{t('pr_toner_yield')}</span>
+          <div class="row wrap" style="gap:6px">
+            {#each [500, 1000, 1500, 2000] as y}
+              <button type="button" class="chip" class:on={tonerYield === y} onclick={() => (tonerYield = y)}>{y}</button>
+            {/each}
+            <input class="input" type="number" min="100" max="50000" step="50" bind:value={tonerYield} style="width:92px" />
+          </div>
+        </div>
+        <div class="row wrap">
+          <button class="btn" onclick={() => saveToner('set')} disabled={tonerBusy}>{t('pr_toner_save')}</button>
+          <button class="btn ghost" onclick={() => (editingToner = false)}>{t('pr_cancel')}</button>
+        </div>
+      </div>
     {/if}
   </section>
 
@@ -290,6 +392,32 @@
   }
   .ink .bar > div {
     border-radius: 5px;
+  }
+  .toner-edit {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    display: grid;
+    gap: 12px;
+  }
+  .slider {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .chip {
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 0.82rem;
+    cursor: pointer;
+  }
+  .chip.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
   }
   .jobs {
     list-style: none;

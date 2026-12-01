@@ -37,6 +37,10 @@ struct AppConfig {
   uint32_t rgb_col_ap;
   uint32_t rgb_col_wifi;
   uint32_t rgb_col_error;
+  // Hardware PAGECOUNT-based Smart Toner Tracker (CF248A default = 1000 pages)
+  uint32_t toner_base_page; // Hardware pagecount at 100% (0xFFFFFFFF = uncalibrated)
+  uint32_t toner_used_fb;   // Fallback NVS page counter if HW PAGECOUNT unavailable (0xFFFFFFFF = uncalibrated)
+  uint16_t toner_yield;     // Rated pages per cartridge (default 1000)
 };
 
 void config_load(AppConfig *cfg);

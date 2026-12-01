@@ -19,7 +19,7 @@
   - Tự động chuyển `image/urf` (kể cả ảnh màu RGB24) và `image/pwg-raster` (`sgray_8`, `srgb_8`, `black_8`, `black_1`) → **`PJL + PWG_RASTER (sgray_8, 300/600 dpi)`** bơm **1 chiều qua USB `IF 0` Bulk OUT**.
   - **Khắc phục triệt để lỗi phần cứng `BBLEER` (`USB_TRANSFER_STATUS_OVERFLOW`)** khi nối HP LaserJet M15a vào cổng USB Full-Speed (12 Mbps) của ESP32-S3!
 - **Web UI Offline đầy đủ (tích hợp sẵn trong Flash ESP32-S3, không cần Internet):**
-  - **Printer:** Xem trạng thái máy in thời gian thực (Ready / Printing / Hết giấy / Lỗi), in thử trang A4 600 dpi, theo dõi và hủy lệnh in đang chạy.
+  - **Printer:** Xem trạng thái máy in thời gian thực (Ready / Printing / Hết giấy / Lỗi), **đọc bộ đếm trang phần cứng trực tiếp từ máy in (`@PJL INFO PAGECOUNT`, 28 byte — không lỗi `BBLEER`) & theo dõi % mực đen (`CF248A`) tự động đồng bộ lên AirPrint/macOS/Windows**, in thử trang A4 600 dpi, theo dõi và hủy lệnh in đang chạy.
   - **Files:** Thư viện lưu trữ PDF & ảnh cục bộ trên trình duyệt (IndexedDB), in nhanh chỉ với 1 chạm.
   - **Process (Chỉnh sửa & Photocopy 2 mặt CCCD/CMND):** Chụp/chọn ảnh, tự căn góc & cắt viền tài liệu (perspective crop), xoay, lọc trắng đen/tăng tương phản, **ghép 2 mặt thẻ CCCD/GPLX lên 1 mặt giấy A4**, xuất PDF hoặc in thẳng.
   - **Settings:** Chuyển đổi ngôn ngữ giao diện **Tiếng Việt (đầy đủ dấu) / English**, quét & cấu hình Wi-Fi 2.4 GHz (Captive Portal `HP-AirPrint-Setup`), đổi tên AirPrint & hostname `.local`, **điều khiển đèn LED RGB trên mạch (Status / Solid / Breathe / Rainbow / Off, độ sáng, chọn màu tĩnh, tùy chỉnh riêng màu từng trạng thái & lỗi, chọn chân GPIO 48/38 & nháy Identify)**, xem thông số USB / IEEE 1284 / IPP và **Live Logs** ngay trên trình duyệt.

@@ -30,6 +30,7 @@ static void clamp_rgb(AppConfig *cfg) {
   cfg->rgb_col_ap    &= 0xFFFFFFu;
   cfg->rgb_col_wifi  &= 0xFFFFFFu;
   cfg->rgb_col_error &= 0xFFFFFFu;
+  if (cfg->toner_yield < 100 || cfg->toner_yield > 50000) cfg->toner_yield = 1000;
 }
 
 void config_load(AppConfig *cfg) {
@@ -48,6 +49,9 @@ void config_load(AppConfig *cfg) {
   cfg->rgb_col_ap    = RGB_DEF_AP;
   cfg->rgb_col_wifi  = RGB_DEF_WIFI;
   cfg->rgb_col_error = RGB_DEF_ERROR;
+  cfg->toner_base_page = 0xFFFFFFFFu;
+  cfg->toner_used_fb = 0xFFFFFFFFu;
+  cfg->toner_yield = 1000;
 
   Preferences p;
   if (p.begin(NVS_NS, true)) {
@@ -67,6 +71,9 @@ void config_load(AppConfig *cfg) {
     cfg->rgb_col_ap    = p.getUInt("c_ap",    RGB_DEF_AP);
     cfg->rgb_col_wifi  = p.getUInt("c_wifi",  RGB_DEF_WIFI);
     cfg->rgb_col_error = p.getUInt("c_err",   RGB_DEF_ERROR);
+    cfg->toner_base_page = p.getUInt("t_base", 0xFFFFFFFFu);
+    cfg->toner_used_fb = p.getUInt("t_used", 0xFFFFFFFFu);
+    cfg->toner_yield = p.getUShort("t_yield", 1000);
     p.end();
 
     strlcpy(cfg->wifi_ssid, ssid.c_str(), sizeof(cfg->wifi_ssid));
@@ -104,6 +111,9 @@ void config_save(const AppConfig *cfg) {
     p.putUInt("c_ap",    clean.rgb_col_ap);
     p.putUInt("c_wifi",  clean.rgb_col_wifi);
     p.putUInt("c_err",   clean.rgb_col_error);
+    p.putUInt("t_base",  clean.toner_base_page);
+    p.putUInt("t_used",  clean.toner_used_fb);
+    p.putUShort("t_yield", clean.toner_yield);
     p.end();
   }
 }

@@ -111,8 +111,8 @@ static void handle_state() {
 
   // reasons array (split CSV c.state_reasons, skipping "none")
   j += "\"reasons\":[";
+  bool first_reason = true;
   if (u.connected && c.probed && c.state_reasons[0] && strcmp(c.state_reasons, "none") != 0) {
-    bool first = true;
     const char *rp = c.state_reasons;
     while (*rp) {
       const char *comma = strchr(rp, ',');
@@ -122,20 +122,24 @@ static void handle_state() {
         if (rlen >= sizeof(tok)) rlen = sizeof(tok) - 1;
         memcpy(tok, rp, rlen);
         tok[rlen] = '\0';
-        if (!first) j += ",";
+        if (!first_reason) j += ",";
         j += "\"" + json_escape(tok) + "\"";
-        first = false;
+        first_reason = false;
       }
       if (!comma) break;
       rp = comma + 1;
     }
   }
+  if (u.has_raw_printer && c.toner_level >= 0 && c.toner_level <= 10) {
+    if (!first_reason) j += ",";
+    j += "\"toner-low-warning\"";
+  }
   j += "],";
 
-  // supplies (Black toner - only emit when known)
+  // supplies (Black toner - emitted when calibrated against hardware PAGECOUNT)
   j += "\"supplies\":[";
-  if (u.has_raw_printer && c.probed && c.toner_level >= 0) {
-    j += "{\"name\":\"Black Toner\",\"color\":\"#111827\",\"level\":" + String(c.toner_level) + "}";
+  if (u.has_raw_printer && c.toner_level >= 0) {
+    j += "{\"name\":\"Black Toner (CF248A)\",\"color\":\"#111827\",\"level\":" + String(c.toner_level) + "}";
   }
   j += "],";
 
@@ -222,6 +226,15 @@ static void handle_state() {
   j += "\"wifi\":\""  + fmt24(s_cfg ? s_cfg->rgb_col_wifi  : RGB_DEF_WIFI)  + "\",";
   j += "\"error\":\"" + fmt24(s_cfg ? s_cfg->rgb_col_error : RGB_DEF_ERROR) + "\"";
   j += "}},";
+
+  j += "\"toner\":{";
+  j += "\"page_count\":" + String((long)c.page_count) + ",";
+  j += "\"calibrated\":" + String((s_cfg && (s_cfg->toner_base_page != 0xFFFFFFFFu || s_cfg->toner_used_fb != 0xFFFFFFFFu)) ? "true" : "false") + ",";
+  j += "\"level\":" + String(c.toner_level) + ",";
+  j += "\"remaining\":" + String((long)c.toner_remaining) + ",";
+  j += "\"yield\":" + String(s_cfg ? s_cfg->toner_yield : 1000) + ",";
+  j += "\"base_page\":" + String((unsigned long)(s_cfg ? s_cfg->toner_base_page : 0xFFFFFFFFu));
+  j += "},";
 
   j += "\"sys\":{";
   j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
@@ -373,6 +386,67 @@ static void handle_rgb() {
   s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"RGB LED settings updated.\"}");
 }
 
+static void handle_toner() {
+  if (!s_cfg) {
+    s_srv.send(500, "application/json", "{\"ok\":false,\"message\":\"No config\"}");
+    return;
+  }
+  // Ensure we have latest hardware page count
+  PrinterCaps c;
+  ipp_caps_get(&c);
+  int32_t pc = c.page_count;
+  if (pc < 0 || (s_srv.hasArg("refresh") && s_srv.arg("refresh") == "1")) {
+    int32_t fresh = ipp_refresh_pagecount();
+    if (fresh >= 0) pc = fresh;
+  }
+
+  if (s_srv.hasArg("yield")) {
+    long y = s_srv.arg("yield").toInt();
+    if (y >= 100 && y <= 50000) s_cfg->toner_yield = (uint16_t)y;
+  }
+
+  String action = s_srv.arg("action");
+  if (action == "clear") {
+    s_cfg->toner_base_page = 0xFFFFFFFFu;
+    s_cfg->toner_used_fb = 0xFFFFFFFFu;
+    config_save(s_cfg);
+    ipp_caps_recalc_toner();
+    s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Toner tracking cleared.\"}");
+    return;
+  }
+
+  if (action == "refresh") {
+    int32_t fresh = ipp_refresh_pagecount();
+    String resp = String("{\"ok\":true,\"page_count\":") + String((long)fresh) + "}";
+    s_srv.send(200, "application/json", resp);
+    return;
+  }
+
+  int pct = 100;
+  if (action == "refill") {
+    pct = 100;
+  } else if (s_srv.hasArg("percent")) {
+    pct = s_srv.arg("percent").toInt();
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+  }
+
+  uint32_t yield = s_cfg->toner_yield >= 100 ? s_cfg->toner_yield : 1000;
+  uint32_t used = ((uint32_t)(100 - pct) * yield + 50u) / 100u;
+  s_cfg->toner_used_fb = used;
+  if (pc >= 0) {
+    s_cfg->toner_base_page = ((uint32_t)pc > used) ? ((uint32_t)pc - used) : 0;
+  } else {
+    s_cfg->toner_base_page = 0xFFFFFFFFu; // Will auto-anchor once HW PAGECOUNT is read
+  }
+  config_save(s_cfg);
+  ipp_caps_recalc_toner();
+
+  log_printf(TAG, "Toner calibrated: pct=%d%% yield=%u hw_page=%ld used=%lu",
+             pct, (unsigned)yield, (long)pc, (unsigned long)used);
+  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Toner level updated!\"}");
+}
+
 static void handle_identify() {
   rgb_led_identify(2600);
   log_printf(TAG, "RGB Identify flash triggered from Web UI");
@@ -425,6 +499,7 @@ void web_ui_init(AppConfig *cfg, bool ap_mode) {
   s_srv.on("/api/scan", HTTP_GET, handle_scan);
   s_srv.on("/api/config", HTTP_POST, handle_config);
   s_srv.on("/api/rgb", HTTP_POST, handle_rgb);
+  s_srv.on("/api/toner", HTTP_POST, handle_toner);
   s_srv.on("/api/identify", HTTP_POST, handle_identify);
   s_srv.on("/api/probe", HTTP_POST, handle_probe);
   s_srv.on("/api/testprint", HTTP_POST, handle_testprint);

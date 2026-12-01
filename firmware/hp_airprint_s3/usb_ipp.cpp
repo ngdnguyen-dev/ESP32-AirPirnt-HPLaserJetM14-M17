@@ -20,6 +20,7 @@ static constexpr uint8_t PRN_REQ_GET_PORT_STATUS = 1;
 static constexpr uint8_t PRN_REQ_SOFT_RESET = 2;
 
 static constexpr size_t OUT_BUF_SIZE = 4096;
+static constexpr size_t IN_BUF_SIZE = 64; // Strict single Full-Speed packet (<64B replies only)
 static constexpr size_t CTRL_BUF_SIZE = 1024;
 
 struct UsbPrintChannel {
@@ -31,9 +32,14 @@ struct UsbPrintChannel {
   bool claimed;
 
   usb_transfer_t *out_xfer;
+  usb_transfer_t *in_xfer;
   SemaphoreHandle_t out_sem;
+  SemaphoreHandle_t in_sem;
   volatile bool out_inflight;
+  volatile bool in_inflight;
   volatile usb_transfer_status_t out_status;
+  volatile usb_transfer_status_t in_status;
+  volatile int in_actual;
 };
 
 static usb_host_client_handle_t s_client = nullptr;
@@ -90,6 +96,16 @@ static void out_cb(usb_transfer_t *xfer) {
     ch->out_status = xfer->status;
     ch->out_inflight = false;
     xSemaphoreGive(ch->out_sem);
+  }
+}
+
+static void in_cb(usb_transfer_t *xfer) {
+  UsbPrintChannel *ch = (UsbPrintChannel *)xfer->context;
+  if (ch) {
+    ch->in_status = xfer->status;
+    ch->in_actual = xfer->actual_num_bytes;
+    ch->in_inflight = false;
+    xSemaphoreGive(ch->in_sem);
   }
 }
 
@@ -248,6 +264,7 @@ static void teardown_device() {
 
   if (s_dev && s_chan.claimed) {
     abort_endpoint_safe(s_chan.ep_out);
+    if (s_chan.ep_in) abort_endpoint_safe(s_chan.ep_in);
   }
 
   // Reclaim channel token if held
@@ -260,13 +277,17 @@ static void teardown_device() {
   // Wait for any in-flight transfers
   uint32_t t1 = millis();
   while ((millis() - t1) < 1000) {
-    if (!s_ctrl_inflight && !s_chan.out_inflight) break;
+    if (!s_ctrl_inflight && !s_chan.out_inflight && !s_chan.in_inflight) break;
     usb_host_client_handle_events(s_client, pdMS_TO_TICKS(20));
   }
 
   if (s_chan.out_xfer) {
     usb_host_transfer_free(s_chan.out_xfer);
     s_chan.out_xfer = nullptr;
+  }
+  if (s_chan.in_xfer) {
+    usb_host_transfer_free(s_chan.in_xfer);
+    s_chan.in_xfer = nullptr;
   }
   if (s_chan.claimed && s_dev) {
     usb_host_interface_release(s_client, s_dev, s_chan.intf_num);
@@ -275,6 +296,10 @@ static void teardown_device() {
   if (s_chan.out_sem) {
     vSemaphoreDelete(s_chan.out_sem);
     s_chan.out_sem = nullptr;
+  }
+  if (s_chan.in_sem) {
+    vSemaphoreDelete(s_chan.in_sem);
+    s_chan.in_sem = nullptr;
   }
   s_chan.valid = false;
 
@@ -351,16 +376,23 @@ static void open_new_device(uint8_t dev_addr) {
     if (err == ESP_OK) {
       s_chan.claimed = true;
       s_chan.out_sem = xSemaphoreCreateBinary();
+      if (s_chan.ep_in) s_chan.in_sem = xSemaphoreCreateBinary();
       if (usb_host_transfer_alloc(OUT_BUF_SIZE, 0, &s_chan.out_xfer) == ESP_OK) {
         s_chan.out_xfer->device_handle = s_dev;
         s_chan.out_xfer->bEndpointAddress = s_chan.ep_out;
         s_chan.out_xfer->callback = out_cb;
         s_chan.out_xfer->context = &s_chan;
+        if (s_chan.ep_in && usb_host_transfer_alloc(IN_BUF_SIZE, 0, &s_chan.in_xfer) == ESP_OK) {
+          s_chan.in_xfer->device_handle = s_dev;
+          s_chan.in_xfer->bEndpointAddress = s_chan.ep_in;
+          s_chan.in_xfer->callback = in_cb;
+          s_chan.in_xfer->context = &s_chan;
+        }
         int idx = 0;
         xQueueSend(s_chan_pool, &idx, 0);
         claimed_ok = true;
-        log_printf(TAG, "Claimed USB Printer IF %u alt %u (1-way Bulk OUT=0x%02X)",
-                   s_chan.intf_num, s_chan.alt_setting, s_chan.ep_out);
+        log_printf(TAG, "Claimed USB Printer IF %u alt %u (OUT=0x%02X IN=0x%02X)",
+                   s_chan.intf_num, s_chan.alt_setting, s_chan.ep_out, s_chan.ep_in);
       } else {
         log_printf(TAG, "Failed to alloc Bulk OUT transfer");
         s_chan.valid = false;
@@ -536,6 +568,70 @@ int usb_ipp_write(int ch_idx, const uint8_t *data, size_t len, uint32_t timeout_
     sent += chunk;
   }
   return (int)sent;
+}
+
+int usb_ipp_pjl_query(int ch_idx, const char *pjl_cmd, char *reply_out, size_t reply_cap, uint32_t timeout_ms) {
+  if (ch_idx != 0 || !pjl_cmd || !reply_out || reply_cap < 2) return -1;
+  reply_out[0] = '\0';
+  if (s_gone || !s_chan.valid || !s_chan.in_xfer || !s_chan.ep_in) return -1;
+
+  char req[256];
+  int rlen = snprintf(req, sizeof(req), "\x1b%%-12345X%s\r\n\x1b%%-12345X", pjl_cmd);
+  if (rlen <= 0 || rlen >= (int)sizeof(req)) return -1;
+
+  if (usb_ipp_write(ch_idx, (const uint8_t *)req, (size_t)rlen, 2000) != rlen) {
+    return -1;
+  }
+
+  size_t total = 0;
+  uint32_t deadline = millis() + timeout_ms;
+  while (!s_gone && total + 1 < reply_cap) {
+    int32_t rem = (int32_t)(deadline - millis());
+    if (rem <= 0) break;
+
+    xSemaphoreTake(s_chan.in_sem, 0);
+    s_chan.in_xfer->num_bytes = IN_BUF_SIZE;
+    s_chan.in_xfer->timeout_ms = (uint32_t)rem;
+    s_chan.in_inflight = true;
+
+    esp_err_t err = usb_host_transfer_submit(s_chan.in_xfer);
+    if (err != ESP_OK) {
+      s_chan.in_inflight = false;
+      return -1;
+    }
+
+    uint32_t wait_ms = (uint32_t)rem < 30 ? 30 : (uint32_t)rem;
+    if (xSemaphoreTake(s_chan.in_sem, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
+      abort_endpoint_safe(s_chan.ep_in);
+      xSemaphoreTake(s_chan.in_sem, pdMS_TO_TICKS(500));
+      break;
+    }
+
+    if (s_chan.in_status != USB_TRANSFER_STATUS_COMPLETED) {
+      if (s_chan.in_status == USB_TRANSFER_STATUS_OVERFLOW || s_chan.in_status == USB_TRANSFER_STATUS_STALL) {
+        abort_endpoint_safe(s_chan.ep_in);
+      }
+      if (total > 0) break;
+      return -(int)s_chan.in_status;
+    }
+
+    int got = s_chan.in_actual;
+    if (got == 0) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
+    }
+    size_t cp = (size_t)got;
+    if (total + cp >= reply_cap) cp = reply_cap - 1 - total;
+    memcpy(reply_out + total, s_chan.in_xfer->data_buffer, cp);
+    total += cp;
+    reply_out[total] = '\0';
+
+    // PJL replies terminate with Form Feed (0x0C) or short packet (< 64 B)
+    if (memchr(s_chan.in_xfer->data_buffer, 0x0C, (size_t)got) != nullptr || got < (int)IN_BUF_SIZE) {
+      break;
+    }
+  }
+  return (int)total;
 }
 
 bool usb_ipp_get_port_status(uint8_t *status_out) {

@@ -35,6 +35,10 @@ void usb_ipp_release(int ch);
 // 1-way Bulk OUT write to IF 0. Returns bytes written or -1 on error.
 int usb_ipp_write(int ch, const uint8_t *data, size_t len, uint32_t timeout_ms);
 
+// Safe short (<64 B) PJL/PML query over IF 0 Bulk OUT + Bulk IN (0x82).
+// Caller must hold `ch` via usb_ipp_acquire(). Returns reply length (>=0), or -1 on error/overflow.
+int usb_ipp_pjl_query(int ch, const char *pjl_cmd, char *reply_out, size_t reply_cap, uint32_t timeout_ms = 1200);
+
 // EP0 USB Printer Class GET_PORT_STATUS (bit5=PaperEmpty, bit4=Selected, bit3=NoError).
 bool usb_ipp_get_port_status(uint8_t *status_out);
 

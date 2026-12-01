@@ -133,6 +133,7 @@ void setup() {
   config_load(&g_cfg);
   rgb_led_init(&g_cfg);
   ipp_caps_init_defaults();
+  ipp_caps_bind_config(&g_cfg);
 
   // Start USB Host first so printer enumerates right away while Wi-Fi connects
   usb_ipp_init(on_usb_printer_event);
@@ -203,8 +204,11 @@ void loop() {
     airprint_mdns_start(g_cfg.hostname, g_cfg.printer_name);
   }
 
-  // Update onboard WS2812 RGB LED based on live status or user mode
+  // Update onboard WS2812 RGB LED based on live status or user mode,
+  // and auto-refresh hardware PAGECOUNT ~7s after any print job finishes.
   {
+    static uint32_t s_last_print_count = 0;
+    static uint32_t s_pc_refresh_at = 0;
     ProxyStats ps;
     ipp_proxy_get_stats(&ps);
     UsbPrinterInfo ui;
@@ -212,9 +216,18 @@ void loop() {
     bool usb_ok = ui.has_raw_printer;
     bool err = usb_ok && ((ui.port_status & 0x20) != 0 || (ui.port_status & 0x08) == 0);
     rgb_led_loop(g_ap_mode, WiFi.status() == WL_CONNECTED, usb_ok, ps.active_job_id != 0, err);
+
+    if (ps.print_requests != s_last_print_count && ps.active_job_id == 0) {
+      s_last_print_count = ps.print_requests;
+      s_pc_refresh_at = millis() + 7000;
+    }
+    if (s_pc_refresh_at != 0 && ps.active_job_id == 0 && (int32_t)(millis() - s_pc_refresh_at) >= 0) {
+      s_pc_refresh_at = 0;
+      ipp_refresh_pagecount();
+    }
   }
 
-  // Optional serial shortcuts for quick bench testing: 't' = print A4 test page
+  // Optional serial shortcuts for quick bench testing: 't' = print A4 test page, 'p' = read pagecount
   if (Serial.available()) {
     char c = (char)Serial.read();
     if (c == 't' || c == 'T') {
@@ -223,6 +236,9 @@ void loop() {
       bool ok = ipp_send_test_page(msg);
       ipp_proxy_record_job("Test Page (Serial)", "ESP32", ok, 0, ok ? 1 : 0);
       log_printf(TAG, "Test page result: %s (%s)", ok ? "OK" : "FAIL", msg.c_str());
+    } else if (c == 'p' || c == 'P') {
+      int32_t pc = ipp_refresh_pagecount();
+      log_printf(TAG, "Serial 'p' -> PAGECOUNT=%ld", (long)pc);
     }
   }
 

@@ -127,6 +127,9 @@ static void job_finish(uint32_t id, int ipp_state, const char *state_str,
   if (s_stats.active_job_id == id) s_stats.active_job_id = 0;
   s_stats.bytes_sent_to_printer += bytes;
   xSemaphoreGive(s_stats_mtx);
+  if (ipp_state == 9 && pages > 0) {
+    ipp_toner_on_pages_printed(pages);
+  }
 }
 
 static bool job_request_cancel(uint32_t id) {
@@ -632,6 +635,8 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
   } else if (!(port_st & 0x08)) {
     pstate = 5;
     reason = "other-error";
+  } else if (c.toner_level >= 0 && c.toner_level <= 10) {
+    reason = "toner-low-warning";
   }
 
   String ip = current_ip_str();
@@ -767,6 +772,16 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
 
   r.str(0x44, "identify-actions-default", "flash");
   r.str(0x44, "identify-actions-supported", "flash");
+
+  // Expose live hardware-pagecount-tracked toner level to AirPrint / macOS / Windows!
+  if (c.toner_level >= 0) {
+    r.str(0x42, "marker-names", "Black Toner (CF248A)");
+    r.str(0x42, "marker-colors", "#000000");
+    r.str(0x44, "marker-types", "toner");
+    r.i32(0x21, "marker-high-levels", 100);
+    r.i32(0x21, "marker-low-levels", 10);
+    r.i32(0x21, "marker-levels", c.toner_level);
+  }
 
   r.end();
 }

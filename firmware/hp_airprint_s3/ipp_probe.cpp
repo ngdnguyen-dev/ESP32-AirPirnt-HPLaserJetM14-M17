@@ -14,6 +14,69 @@ static const char *TAG = "IPP";
 
 static PrinterCaps s_caps;
 static SemaphoreHandle_t s_caps_mtx = nullptr;
+static AppConfig *s_cfg = nullptr;
+
+static void recalc_toner_locked() {
+  if (!s_cfg) {
+    s_caps.toner_level = -1;
+    s_caps.toner_remaining = -1;
+    return;
+  }
+  uint32_t yield = s_cfg->toner_yield >= 100 ? s_cfg->toner_yield : 1000;
+  uint32_t used = 0;
+  bool calibrated = false;
+
+  if (s_caps.page_count >= 0 && s_cfg->toner_base_page != 0xFFFFFFFFu) {
+    // Primary: exact hardware lifetime page counter
+    uint32_t cur = (uint32_t)s_caps.page_count;
+    used = (cur > s_cfg->toner_base_page) ? (cur - s_cfg->toner_base_page) : 0;
+    s_cfg->toner_used_fb = used;
+    calibrated = true;
+  } else if (s_cfg->toner_used_fb != 0xFFFFFFFFu) {
+    // Fallback: ESP32 NVS counter (also auto-anchors base_page once HW page_count arrives!)
+    used = s_cfg->toner_used_fb;
+    if (s_caps.page_count >= 0 && s_cfg->toner_base_page == 0xFFFFFFFFu) {
+      uint32_t cur = (uint32_t)s_caps.page_count;
+      s_cfg->toner_base_page = (cur > used) ? (cur - used) : 0;
+      config_save(s_cfg);
+    }
+    calibrated = true;
+  }
+
+  if (!calibrated) {
+    s_caps.toner_level = -1;
+    s_caps.toner_remaining = -1;
+    return;
+  }
+  int32_t rem = (used < yield) ? (int32_t)(yield - used) : 0;
+  int pct = (int)((rem * 100 + (int32_t)(yield / 2)) / (int32_t)yield);
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  s_caps.toner_remaining = rem;
+  s_caps.toner_level = pct;
+}
+
+void ipp_caps_bind_config(AppConfig *cfg) {
+  s_cfg = cfg;
+  ipp_caps_recalc_toner();
+}
+
+void ipp_caps_recalc_toner() {
+  if (!s_caps_mtx) return;
+  if (xSemaphoreTake(s_caps_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    recalc_toner_locked();
+    xSemaphoreGive(s_caps_mtx);
+  }
+}
+
+void ipp_toner_on_pages_printed(uint32_t pages) {
+  if (!s_cfg || pages == 0) return;
+  if (s_cfg->toner_used_fb != 0xFFFFFFFFu) {
+    s_cfg->toner_used_fb += pages;
+    config_save(s_cfg);
+    ipp_caps_recalc_toner();
+  }
+}
 
 static void make_deterministic_uuid(char *out, size_t cap) {
   uint8_t mac[6] = {};
@@ -58,6 +121,8 @@ void ipp_caps_init_defaults() {
     s_caps.state = 3;
     strlcpy(s_caps.state_reasons, "none", sizeof(s_caps.state_reasons));
     s_caps.toner_level = -1;
+    s_caps.page_count = -1;
+    s_caps.toner_remaining = -1;
     s_caps.preferred_dpi = 600;
     xSemaphoreGive(s_caps_mtx);
   }
@@ -71,6 +136,39 @@ void ipp_caps_get(PrinterCaps *out) {
   } else {
     memset(out, 0, sizeof(*out));
   }
+}
+
+static int32_t parse_pjl_pagecount(const char *rep) {
+  if (!rep || !rep[0]) return -1;
+  const char *p = strstr(rep, "PAGECOUNT");
+  if (p) p += 9;
+  else p = rep;
+  while (*p && (*p < '0' || *p > '9')) p++;
+  if (!*p) return -1;
+  long val = strtol(p, nullptr, 10);
+  return val >= 0 ? (int32_t)val : -1;
+}
+
+int32_t ipp_refresh_pagecount() {
+  if (!usb_ipp_has_ipp_channels()) return -1;
+  // Non-blocking / brief acquire so we never interfere with an active print job
+  int ch = usb_ipp_acquire(250);
+  if (ch < 0) return -1;
+
+  char rep[96] = "";
+  int r = usb_ipp_pjl_query(ch, "@PJL INFO PAGECOUNT", rep, sizeof(rep), 1200);
+  usb_ipp_release(ch);
+
+  int32_t pc = (r > 0) ? parse_pjl_pagecount(rep) : -1;
+  if (pc >= 0 && s_caps_mtx && xSemaphoreTake(s_caps_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    s_caps.page_count = pc;
+    recalc_toner_locked();
+    int lvl = s_caps.toner_level;
+    int32_t rem = s_caps.toner_remaining;
+    xSemaphoreGive(s_caps_mtx);
+    log_printf(TAG, "Hardware PAGECOUNT=%ld (toner=%d%%, rem=%ld pages)", (long)pc, lvl, (long)rem);
+  }
+  return pc;
 }
 
 bool ipp_probe_printer() {
@@ -128,9 +226,14 @@ bool ipp_probe_printer() {
   caps.probed = true;
 
   if (xSemaphoreTake(s_caps_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    caps.page_count = s_caps.page_count;
     s_caps = caps;
+    recalc_toner_locked();
     xSemaphoreGive(s_caps_mtx);
   }
+
+  // Safely read 28-byte hardware lifetime PAGECOUNT (<64B, zero BBLEER)
+  ipp_refresh_pagecount();
 
   log_printf(TAG, "Printer ready: \"%s\" (IF0 PWG_RASTER 300/600dpi sgray_8, port=0x%02X, state=%s)",
              caps.make_model, ps, caps.state_reasons);
