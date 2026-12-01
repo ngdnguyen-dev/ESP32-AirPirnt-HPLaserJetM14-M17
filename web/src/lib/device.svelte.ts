@@ -75,6 +75,14 @@ export interface ExtraState {
     brightness: number;
     color: string;
     pin: number;
+    status_colors?: {
+      ready: string;
+      print: string;
+      nousb: string;
+      ap: string;
+      wifi: string;
+      error: string;
+    };
   };
   sys: {
     free_heap: number;

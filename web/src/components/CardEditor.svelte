@@ -14,6 +14,7 @@
   import { renderRef, refSize, updateItem, work, type Item, type PageRef } from '../lib/process.svelte';
   import { addFile, isSupported, type StoredFile } from '../lib/files.svelte';
   import { pickFiles, toast } from '../lib/ui.svelte';
+  import { t } from '../lib/i18n.svelte';
 
   type Card = Extract<Item, { kind: 'card' }>;
   let { id, onclose }: { id: string; onclose: () => void } = $props();
@@ -49,7 +50,7 @@
   }
 
   async function fromFiles(side: 'front' | 'back') {
-    const [f] = await pickFiles(`Choose the ${side} of the card`, false);
+    const [f] = await pickFiles(side === 'front' ? t('ce_pick_front') : t('ce_pick_back'), false);
     if (f) {
       busySide = side;
       try {
@@ -65,13 +66,13 @@
     const file = el.files?.[0];
     el.value = '';
     if (!file) return;
-    if (!isSupported(file.type, file.name)) return toast('Choose an image or PDF', 'error');
+    if (!isSupported(file.type, file.name)) return toast(t('pr_only_pdf_img'), 'error');
     busySide = side;
     try {
       const f = await addFile({ name: file.name, blob: file, source: 'upload' });
       set(side, await autoRef(f));
     } catch (err) {
-      toast(`Cannot open ${file.name}: ${(err as Error).message}`, 'error');
+      toast(`${t('pr_cannot_open')} ${file.name}: ${(err as Error).message}`, 'error');
     } finally {
       busySide = '';
     }
@@ -83,30 +84,27 @@
 </script>
 
 {#if card}
-  <Modal title="ID card copy" {onclose} wide>
+  <Modal title={t('ce_title')} {onclose} wide>
     <div class="layout">
       <div class="sides">
-        <p class="muted small">
-          Both sides of a card (CCCD / ID card) on one A4 sheet at real ISO ID-1 size (85.6 × 54 mm). Take a photo or
-          pick pictures from Files, then adjust the crop if needed.
-        </p>
+        <p class="muted small">{t('ce_desc')}</p>
         {#each ['front', 'back'] as const as side}
           {@const ref = card[side]}
           <div class="side card">
             <div class="row">
-              <h3 class="grow">{side === 'front' ? 'Front' : 'Back'}</h3>
+              <h3 class="grow">{side === 'front' ? t('ce_front') : t('ce_back')}</h3>
               {#if ref}
-                <button class="icon-btn" onclick={() => (editing = side)} aria-label="Adjust the crop" title="Adjust"><Crop size={18} /></button>
-                <button class="icon-btn" onclick={() => set(side, null)} aria-label="Remove" title="Remove"><X size={18} /></button>
+                <button class="icon-btn" onclick={() => (editing = side)} aria-label={t('pc_crop')} title={t('pc_crop')}><Crop size={18} /></button>
+                <button class="icon-btn" onclick={() => set(side, null)} aria-label={t('pc_remove')} title={t('pc_remove')}><X size={18} /></button>
               {/if}
             </div>
             <div class="slot" style:aspect-ratio={aspect}>
               {#if busySide === side}
-                <div class="center muted"><LoaderCircle class="spin" /> Processing…</div>
+                <div class="center muted"><LoaderCircle class="spin" /> {t('ce_processing')}</div>
               {:else if ref}
                 <ItemThumb item={{ id: `${id}-${side}`, kind: 'page', ref }} max={300} />
               {:else}
-                <div class="center muted small">Not set yet</div>
+                <div class="center muted small">{t('ce_not_set')}</div>
               {/if}
             </div>
             <div class="row wrap">
@@ -114,9 +112,9 @@
                 class="btn primary"
                 onclick={() => (side === 'front' ? frontInput?.click() : backInput?.click())}
                 disabled={!!busySide}
-                ><Camera size={17} /> Photo / Upload</button
+                ><Camera size={17} /> {t('ce_photo_upload')}</button
               >
-              <button class="btn" onclick={() => fromFiles(side)} disabled={!!busySide}><FolderOpen size={17} /> From Files</button>
+              <button class="btn" onclick={() => fromFiles(side)} disabled={!!busySide}><FolderOpen size={17} /> {t('ce_from_files')}</button>
             </div>
           </div>
         {/each}
@@ -126,12 +124,12 @@
       <div class="sheet">
         <div class="page"><ItemThumb item={card} max={420} /></div>
         <button class="btn ghost" onclick={turn}>
-          {#if card.vertical}<RectangleHorizontal size={17} /> Landscape card{:else}<RectangleVertical size={17} /> Portrait card{/if}
+          {#if card.vertical}<RectangleHorizontal size={17} /> {t('ce_landscape')}{:else}<RectangleVertical size={17} /> {t('ce_portrait')}{/if}
         </button>
       </div>
     </div>
     {#snippet footer()}
-      <button class="btn primary" onclick={onclose}>Done</button>
+      <button class="btn primary" onclick={onclose}>{t('fl_done')}</button>
     {/snippet}
   </Modal>
 
@@ -140,7 +138,7 @@
     <CropEditor
       ref={card[side]!}
       {aspect}
-      title={`Adjust the ${side}`}
+      title={side === 'front' ? t('ce_adjust_front') : t('ce_adjust_back')}
       onsave={(r) => set(side, r)}
       onclose={() => (editing = '')}
     />

@@ -22,6 +22,7 @@
   import { renderJob, sendJob, type PrintOptions } from '../lib/print';
   import { whiteCanvas, type Source } from '../lib/source';
   import { toast } from '../lib/ui.svelte';
+  import { pluralPages, t } from '../lib/i18n.svelte';
 
   let { file, onclose }: { file: StoredFile; onclose: () => void } = $props();
 
@@ -64,9 +65,9 @@
   const selected = $derived(parseRanges(range, count));
   const p = $derived(device.printer);
   const blocker = $derived.by(() => {
-    if (!device.online) return 'The printer box is not reachable.';
-    if (!p?.connected) return 'No printer is connected to the printer box.';
-    if (p.state === 'processing') return 'The printer is busy with another job.';
+    if (!device.online) return t('pd_blocker_offline');
+    if (!p?.connected) return t('pd_blocker_nousb');
+    if (p.state === 'processing') return t('pd_blocker_busy');
     return '';
   });
 
@@ -123,13 +124,13 @@
         o,
         (done, total) => {
           frac = done / total;
-          detail = `Preparing page ${Math.min(total, Math.floor(done) + 1)} of ${total}`;
+          detail = t('pd_preparing', { cur: Math.min(total, Math.floor(done) + 1), total });
         },
         signal,
       );
       phase = 'send';
       frac = 0;
-      detail = 'Sending to the printer';
+      detail = t('pd_sending');
       await sendJob(
         doc,
         name,
@@ -137,18 +138,18 @@
           frac = f;
           if (f >= 1) {
             phase = 'finish';
-            detail = 'Finishing the last page';
+            detail = t('pd_finishing');
           }
         },
         signal,
       );
-      toast(`Printed ${sheets} page${sheets === 1 ? '' : 's'} of ${name}`, 'ok');
+      toast(t('pd_printed', { n: sheets, name }), 'ok');
       if (!closed) onclose();
     } catch (e) {
       if ((e as Error).name === 'AbortError') {
-        toast('Print canceled');
+        toast(t('pd_canceled'));
       } else {
-        toast(`Print failed: ${(e as Error).message}`, 'error', [], 9000);
+        toast(`${t('pd_failed')}: ${(e as Error).message}`, 'error', [], 9000);
       }
       phase = 'setup';
     } finally {
@@ -173,7 +174,7 @@
   });
 </script>
 
-<Modal title="Print {file.name}" onclose={close} wide>
+<Modal title={t('pd_title', { name: file.name })} onclose={close} wide>
   <div class="layout">
     <div class="left">
       <div class="preview" bind:this={previewEl} style:aspect-ratio={`${PAPERS[paper].w} / ${PAPERS[paper].h}`}>
@@ -183,12 +184,12 @@
       </div>
       {#if count > 1}
         <div class="pager row">
-          <button class="icon-btn" onclick={() => pageIdx--} disabled={pageIdx === 0} aria-label="Previous page"><ChevronLeft /></button>
-          <span class="small muted">Page {pageIdx + 1} of {count}</span>
-          <button class="icon-btn" onclick={() => pageIdx++} disabled={pageIdx >= count - 1} aria-label="Next page"><ChevronRight /></button>
+          <button class="icon-btn" onclick={() => pageIdx--} disabled={pageIdx === 0} aria-label="Previous"><ChevronLeft /></button>
+          <span class="small muted">{t('page_of', { cur: pageIdx + 1, total: count })}</span>
+          <button class="icon-btn" onclick={() => pageIdx++} disabled={pageIdx >= count - 1} aria-label="Next"><ChevronRight /></button>
         </div>
       {/if}
-      <p class="small muted center">The dashed line shows what the printer can reach.</p>
+      <p class="small muted center">{t('pd_margin_hint')}</p>
     </div>
 
     <div class="opts">
@@ -198,67 +199,67 @@
           <div class="bar"><div style:width={`${Math.max(2, frac * 100)}%`}></div></div>
           <p class="small muted">
             {#if phase === 'render'}
-              Pages are prepared here in the browser, then sent.
+              {t('pd_render_hint')}
             {:else}
-              The printer prints while it receives. You can close this window; progress shows on the Printer page.
+              {t('pd_send_hint')}
             {/if}
           </p>
-          <button class="btn danger" onclick={() => abort?.abort()}>Cancel</button>
+          <button class="btn danger" onclick={() => abort?.abort()}>{t('pr_cancel')}</button>
         </div>
       {/if}
       <fieldset disabled={phase !== 'setup'}>
         <div class="field">
-          <span class="label">Copies</span>
+          <span class="label">{t('pd_copies')}</span>
           <div class="stepper">
-            <button class="icon-btn" onclick={() => (copies = Math.max(1, copies - 1))} aria-label="Fewer"><Minus size={16} /></button>
-            <input class="input" type="number" min="1" max="99" bind:value={copies} aria-label="Copies" />
-            <button class="icon-btn" onclick={() => (copies = Math.min(99, copies + 1))} aria-label="More"><Plus size={16} /></button>
+            <button class="icon-btn" onclick={() => (copies = Math.max(1, copies - 1))} aria-label="-"><Minus size={16} /></button>
+            <input class="input" type="number" min="1" max="99" bind:value={copies} aria-label={t('pd_copies')} />
+            <button class="icon-btn" onclick={() => (copies = Math.min(99, copies + 1))} aria-label="+"><Plus size={16} /></button>
           </div>
         </div>
         {#if count > 1}
           <div class="field">
-            <span class="label">Pages</span>
-            <input class="input" placeholder="All {count} pages, or e.g. 1-3, 5" bind:value={range} />
-            {#if !selected}<span class="err small">Pages 1 to {count}, e.g. "1-3, 5"</span>{/if}
+            <span class="label">{t('pd_pages')}</span>
+            <input class="input" placeholder={t('pd_pages_ph', { count })} bind:value={range} />
+            {#if !selected}<span class="err small">{t('pd_pages_err', { count })}</span>{/if}
           </div>
         {/if}
         <div class="field">
-          <span class="label">Paper</span>
+          <span class="label">{t('pd_paper')}</span>
           <div class="seg">
             <button class:on={paper === 'a4'} onclick={() => (paper = 'a4')}>A4</button>
             <button class:on={paper === 'letter'} onclick={() => (paper = 'letter')}>Letter</button>
           </div>
         </div>
         <div class="field">
-          <span class="label">Size</span>
+          <span class="label">{t('pd_size')}</span>
           <div class="seg">
-            <button class:on={fit === 'fit'} onclick={() => (fit = 'fit')}>Fit to page</button>
-            <button class:on={fit === 'fill'} onclick={() => (fit = 'fill')}>Fill page</button>
-            <button class:on={fit === 'actual'} onclick={() => (fit = 'actual')}>Actual size</button>
+            <button class:on={fit === 'fit'} onclick={() => (fit = 'fit')}>{t('pd_fit')}</button>
+            <button class:on={fit === 'fill'} onclick={() => (fit = 'fill')}>{t('pd_fill')}</button>
+            <button class:on={fit === 'actual'} onclick={() => (fit = 'actual')}>{t('pd_actual')}</button>
           </div>
         </div>
         <div class="field">
-          <span class="label">Orientation</span>
+          <span class="label">{t('pd_orient')}</span>
           <div class="seg">
-            <button class:on={orientation === 'auto'} onclick={() => (orientation = 'auto')}>Auto</button>
-            <button class:on={orientation === 'portrait'} onclick={() => (orientation = 'portrait')}>Portrait</button>
-            <button class:on={orientation === 'landscape'} onclick={() => (orientation = 'landscape')}>Landscape</button>
+            <button class:on={orientation === 'auto'} onclick={() => (orientation = 'auto')}>{t('pd_auto')}</button>
+            <button class:on={orientation === 'portrait'} onclick={() => (orientation = 'portrait')}>{t('pd_portrait')}</button>
+            <button class:on={orientation === 'landscape'} onclick={() => (orientation = 'landscape')}>{t('pd_landscape')}</button>
           </div>
         </div>
         <div class="field">
-          <span class="label">Color</span>
+          <span class="label">{t('pd_color')}</span>
           <div class="seg">
-            <button class:on={!gray} onclick={() => (gray = false)}>Color</button>
-            <button class:on={gray} onclick={() => (gray = true)}>Black &amp; white</button>
+            <button class:on={!gray} onclick={() => (gray = false)}>{t('pd_color_opt')}</button>
+            <button class:on={gray} onclick={() => (gray = true)}>{t('pd_bw_opt')}</button>
           </div>
         </div>
         <div class="field">
-          <span class="label">Quality</span>
+          <span class="label">{t('pd_quality')}</span>
           <div class="seg">
-            <button class:on={dpi === 600} onclick={() => (dpi = 600)}>Standard · 600 dpi</button>
-            <button class:on={dpi === 300} onclick={() => (dpi = 300)}>Fast · 300 dpi</button>
+            <button class:on={dpi === 600} onclick={() => (dpi = 600)}>{t('pd_dpi600')}</button>
+            <button class:on={dpi === 300} onclick={() => (dpi = 300)}>{t('pd_dpi300')}</button>
           </div>
-          <span class="small muted">300 dpi sends a quarter of the data: quicker for photos.</span>
+          <span class="small muted">{t('pd_dpi_hint')}</span>
         </div>
       </fieldset>
     </div>
@@ -269,12 +270,12 @@
       {#if blocker}
         <span class="err">{blocker}</span>
       {:else}
-        <span class="muted">{p?.name} · {inkSummary(p)}</span>
+        <span class="muted">{p?.name}{inkSummary(p) ? ` · ${inkSummary(p)}` : ''}</span>
       {/if}
     </div>
-    <button class="btn" onclick={close}>{phase === 'setup' ? 'Cancel' : 'Hide'}</button>
+    <button class="btn" onclick={close}>{phase === 'setup' ? t('pr_cancel') : t('pd_hide')}</button>
     <button class="btn primary" onclick={print} disabled={!src || !selected?.length || !!blocker || phase !== 'setup'}>
-      <Printer size={17} /> Print {selected && selected.length * copies > 1 ? `${selected.length * copies} pages` : ''}
+      <Printer size={17} /> {t('fl_print')} {selected && selected.length * copies > 1 ? pluralPages(selected.length * copies) : ''}
     </button>
   {/snippet}
 </Modal>

@@ -7,50 +7,53 @@
   import { device } from '../lib/device.svelte';
   import { files } from '../lib/files.svelte';
   import { work } from '../lib/process.svelte';
+  import { pluralFiles, pluralPages, t } from '../lib/i18n.svelte';
 
   let { current, home }: { current: string; home: boolean } = $props();
 
   const printerLine = $derived.by(() => {
     const p = device.printer;
-    if (!device.loaded) return 'Connecting…';
-    if (!p) return 'Unavailable';
-    if (!p.connected) return 'Printer not connected';
+    if (!device.loaded) return t('st_connecting');
+    if (!p) return t('st_unavailable');
+    if (!p.connected) return t('st_not_connected');
     const job = p.jobs.find((j) => j.id === p.active);
-    if (job && job.state === 'processing') return `Printing · page ${job.pages + 1}`;
+    if (job && job.state === 'processing') return `${t('st_printing')} · ${t('page_num', { n: job.pages + 1 })}`;
     const low = p.supplies.find((s) => s.level >= 0 && s.level <= 10);
-    if (p.reasons.some((r) => r.endsWith('-error'))) return p.message;
-    return low ? `Ready · ${low.name} low` : 'Ready';
+    if (p.reasons.some((r) => r.endsWith('-error'))) return p.message === 'Out of paper' ? t('st_out_of_paper') : t('st_printer_error');
+    if (p.message === 'Out of paper') return t('st_out_of_paper');
+    if (p.message === 'Printer error') return t('st_printer_error');
+    return low ? `${t('st_ready')} · ${low.name} ${t('st_low_toner')}` : t('st_ready');
   });
 
   const netLine = $derived.by(() => {
     const n = device.extra?.net;
-    if (!n) return 'Wi-Fi & diagnostics';
-    if (n.ap_mode) return 'Setup AP · 192.168.4.1';
+    if (!n) return t('st_wifi_diag');
+    if (n.ap_mode) return t('st_ap_setup');
     return `${n.ssid} · ${n.ip}`;
   });
 
   const items = $derived([
-    { id: 'printer', label: 'Printer', icon: Printer, line: printerLine, desc: 'Status, toner and print jobs' },
+    { id: 'printer', label: t('nav_printer'), icon: Printer, line: printerLine, desc: t('nav_desc_printer') },
     {
       id: 'files',
-      label: 'Files',
+      label: t('nav_files'),
       icon: FolderOpen,
-      line: files.loaded ? `${files.list.length} file${files.list.length === 1 ? '' : 's'}` : '…',
-      desc: 'PDFs and pictures: print or download',
+      line: files.loaded ? pluralFiles(files.list.length) : '…',
+      desc: t('nav_desc_files'),
     },
     {
       id: 'process',
-      label: 'Process',
+      label: t('nav_process'),
       icon: Layers,
-      line: work.items.length ? `${work.items.length} page${work.items.length === 1 ? '' : 's'}` : 'Empty',
-      desc: 'Rotate, crop, ID card copies, PDF',
+      line: work.items.length ? pluralPages(work.items.length) : t('st_empty'),
+      desc: t('nav_desc_process'),
     },
     {
       id: 'settings',
-      label: 'Settings',
+      label: t('nav_settings'),
       icon: Settings,
       line: netLine,
-      desc: 'Wi-Fi setup, AirPrint, USB & logs',
+      desc: t('nav_desc_settings'),
     },
   ]);
 
@@ -73,7 +76,7 @@
   </div>
 
   {#if home}
-    <p class="hello">What would you like to do?</p>
+    <p class="hello">{t('nav_hello')}</p>
   {/if}
 
   <ul>
@@ -96,7 +99,7 @@
   <div class="foot">
     <span class="pill {tone}">
       <span class="dot"></span>
-      {device.online ? (tone === 'busy' ? 'Printing' : tone === 'warn' ? 'No printer' : 'Online') : 'Reconnecting…'}
+      {device.online ? (tone === 'busy' ? t('st_printing') : tone === 'warn' ? t('st_no_printer') : t('st_online')) : t('st_reconnecting')}
     </span>
   </div>
 </nav>

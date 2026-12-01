@@ -24,11 +24,16 @@ static void clamp_rgb(AppConfig *cfg) {
   if (cfg->rgb_mode > RGB_BREATHE) cfg->rgb_mode = RGB_STATUS;
   if (cfg->rgb_brightness > 100) cfg->rgb_brightness = 100;
   if (cfg->rgb_pin == 0 || cfg->rgb_pin > 48) cfg->rgb_pin = 48;
+  cfg->rgb_col_ready &= 0xFFFFFFu;
+  cfg->rgb_col_print &= 0xFFFFFFu;
+  cfg->rgb_col_nousb &= 0xFFFFFFu;
+  cfg->rgb_col_ap    &= 0xFFFFFFu;
+  cfg->rgb_col_wifi  &= 0xFFFFFFu;
+  cfg->rgb_col_error &= 0xFFFFFFu;
 }
 
 void config_load(AppConfig *cfg) {
   memset(cfg, 0, sizeof(*cfg));
-  // Defaults
   strlcpy(cfg->printer_name, "HP LaserJet M15a (ESP32)", sizeof(cfg->printer_name));
   strlcpy(cfg->hostname, "hp-airprint", sizeof(cfg->hostname));
   cfg->rgb_mode = RGB_STATUS;
@@ -37,6 +42,12 @@ void config_load(AppConfig *cfg) {
   cfg->rgb_g = 140;
   cfg->rgb_b = 255;
   cfg->rgb_pin = 48;
+  cfg->rgb_col_ready = RGB_DEF_READY;
+  cfg->rgb_col_print = RGB_DEF_PRINT;
+  cfg->rgb_col_nousb = RGB_DEF_NOUSB;
+  cfg->rgb_col_ap    = RGB_DEF_AP;
+  cfg->rgb_col_wifi  = RGB_DEF_WIFI;
+  cfg->rgb_col_error = RGB_DEF_ERROR;
 
   Preferences p;
   if (p.begin(NVS_NS, true)) {
@@ -50,6 +61,12 @@ void config_load(AppConfig *cfg) {
     cfg->rgb_g = p.getUChar("rgb_g", 140);
     cfg->rgb_b = p.getUChar("rgb_b", 255);
     cfg->rgb_pin = p.getUChar("rgb_pin", 48);
+    cfg->rgb_col_ready = p.getUInt("c_ready", RGB_DEF_READY);
+    cfg->rgb_col_print = p.getUInt("c_print", RGB_DEF_PRINT);
+    cfg->rgb_col_nousb = p.getUInt("c_nousb", RGB_DEF_NOUSB);
+    cfg->rgb_col_ap    = p.getUInt("c_ap",    RGB_DEF_AP);
+    cfg->rgb_col_wifi  = p.getUInt("c_wifi",  RGB_DEF_WIFI);
+    cfg->rgb_col_error = p.getUInt("c_err",   RGB_DEF_ERROR);
     p.end();
 
     strlcpy(cfg->wifi_ssid, ssid.c_str(), sizeof(cfg->wifi_ssid));
@@ -81,6 +98,12 @@ void config_save(const AppConfig *cfg) {
     p.putUChar("rgb_g", clean.rgb_g);
     p.putUChar("rgb_b", clean.rgb_b);
     p.putUChar("rgb_pin", clean.rgb_pin);
+    p.putUInt("c_ready", clean.rgb_col_ready);
+    p.putUInt("c_print", clean.rgb_col_print);
+    p.putUInt("c_nousb", clean.rgb_col_nousb);
+    p.putUInt("c_ap",    clean.rgb_col_ap);
+    p.putUInt("c_wifi",  clean.rgb_col_wifi);
+    p.putUInt("c_err",   clean.rgb_col_error);
     p.end();
   }
 }

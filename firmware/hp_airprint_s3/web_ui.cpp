@@ -204,12 +204,24 @@ static void handle_state() {
   char hex_col[10];
   snprintf(hex_col, sizeof(hex_col), "#%02x%02x%02x",
            s_cfg ? s_cfg->rgb_r : 0, s_cfg ? s_cfg->rgb_g : 140, s_cfg ? s_cfg->rgb_b : 255);
+  auto fmt24 = [](uint32_t c) -> String {
+    char b[10];
+    snprintf(b, sizeof(b), "#%06lx", (unsigned long)(c & 0xFFFFFFu));
+    return String(b);
+  };
   j += "\"rgb\":{";
   j += "\"mode\":\"" + String(rgb_mode_to_str(s_cfg ? s_cfg->rgb_mode : RGB_STATUS)) + "\",";
   j += "\"brightness\":" + String(s_cfg ? s_cfg->rgb_brightness : 25) + ",";
   j += "\"color\":\"" + String(hex_col) + "\",";
-  j += "\"pin\":" + String(s_cfg ? s_cfg->rgb_pin : 48);
-  j += "},";
+  j += "\"pin\":" + String(s_cfg ? s_cfg->rgb_pin : 48) + ",";
+  j += "\"status_colors\":{";
+  j += "\"ready\":\"" + fmt24(s_cfg ? s_cfg->rgb_col_ready : RGB_DEF_READY) + "\",";
+  j += "\"print\":\"" + fmt24(s_cfg ? s_cfg->rgb_col_print : RGB_DEF_PRINT) + "\",";
+  j += "\"nousb\":\"" + fmt24(s_cfg ? s_cfg->rgb_col_nousb : RGB_DEF_NOUSB) + "\",";
+  j += "\"ap\":\""    + fmt24(s_cfg ? s_cfg->rgb_col_ap    : RGB_DEF_AP)    + "\",";
+  j += "\"wifi\":\""  + fmt24(s_cfg ? s_cfg->rgb_col_wifi  : RGB_DEF_WIFI)  + "\",";
+  j += "\"error\":\"" + fmt24(s_cfg ? s_cfg->rgb_col_error : RGB_DEF_ERROR) + "\"";
+  j += "}},";
 
   j += "\"sys\":{";
   j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
@@ -249,7 +261,7 @@ static void handle_config() {
   name.trim();
   host.trim();
   if (ssid.length() == 0) {
-    s_srv.send(400, "application/json", "{\"ok\":false,\"message\":\"SSID khong duoc de trong\"}");
+    s_srv.send(400, "application/json", "{\"ok\":false,\"message\":\"Wi-Fi SSID cannot be empty\"}");
     return;
   }
 
@@ -266,7 +278,7 @@ static void handle_config() {
              s_cfg->wifi_ssid, s_cfg->printer_name, s_cfg->hostname);
 
   s_srv.send(200, "application/json",
-             "{\"ok\":true,\"message\":\"Da luu! ESP32-S3 se khoi dong lai sau 2 giay va ket noi Wi-Fi moi.\"}");
+             "{\"ok\":true,\"message\":\"Saved! ESP32-S3 is rebooting to connect to the new Wi-Fi...\"}");
   s_reboot_pending = true;
   s_reboot_at = millis() + 2000;
 }
@@ -277,14 +289,14 @@ static void handle_probe() {
     airprint_mdns_update(s_cfg->hostname, s_cfg->printer_name);
   }
   String resp = String("{\"ok\":") + (ok ? "true" : "false") +
-                ",\"message\":\"" + (ok ? "Da doc thong tin IPP va cap nhat AirPrint!" : "Khong doc duoc IPP tu may in (kiem tra cap USB / log)") + "\"}";
+                ",\"message\":\"" + (ok ? "USB printer probed and AirPrint refreshed." : "Could not probe USB printer (check USB OTG cable).") + "\"}";
   s_srv.send(200, "application/json", resp);
 }
 
 static void handle_testprint() {
   String msg;
   bool ok = ipp_send_test_page(msg);
-  ipp_proxy_record_job("Test Page (A4)", "Web UI", ok, 0, 1);
+  ipp_proxy_record_job("Test Page (A4)", "Web UI", ok, 0, ok ? 1 : 0);
   String resp = String("{\"ok\":") + (ok ? "true" : "false") +
                 ",\"message\":\"" + json_escape(msg.c_str()) + "\"}";
   s_srv.send(200, "application/json", resp);
@@ -293,14 +305,31 @@ static void handle_testprint() {
 static void handle_usbreset() {
   bool ok = usb_ipp_soft_reset();
   String resp = String("{\"ok\":") + (ok ? "true" : "false") +
-                ",\"message\":\"" + (ok ? "Da gui lenh USB Soft Reset" : "Khong gui duoc lenh Reset (chua cam may in)") + "\"}";
+                ",\"message\":\"" + (ok ? "USB Soft Reset sent." : "USB Soft Reset failed (printer not connected).") + "\"}";
   s_srv.send(200, "application/json", resp);
+}
+
+static bool parse_hex24(const String &raw, uint32_t &out) {
+  String c = raw;
+  c.trim();
+  if (c.startsWith("#")) c = c.substring(1);
+  if (c.length() != 6) return false;
+  out = (uint32_t)strtoul(c.c_str(), nullptr, 16) & 0xFFFFFFu;
+  return true;
 }
 
 static void handle_rgb() {
   if (!s_cfg) {
     s_srv.send(500, "application/json", "{\"ok\":false,\"message\":\"No config\"}");
     return;
+  }
+  if (s_srv.hasArg("reset_colors") && s_srv.arg("reset_colors") == "1") {
+    s_cfg->rgb_col_ready = RGB_DEF_READY;
+    s_cfg->rgb_col_print = RGB_DEF_PRINT;
+    s_cfg->rgb_col_nousb = RGB_DEF_NOUSB;
+    s_cfg->rgb_col_ap    = RGB_DEF_AP;
+    s_cfg->rgb_col_wifi  = RGB_DEF_WIFI;
+    s_cfg->rgb_col_error = RGB_DEF_ERROR;
   }
   if (s_srv.hasArg("mode")) {
     s_cfg->rgb_mode = rgb_mode_from_str(s_srv.arg("mode").c_str());
@@ -311,23 +340,28 @@ static void handle_rgb() {
     if (b > 100) b = 100;
     s_cfg->rgb_brightness = (uint8_t)b;
   }
-  if (s_srv.hasArg("color")) {
-    String c = s_srv.arg("color");
-    c.trim();
-    if (c.startsWith("#")) c = c.substring(1);
-    if (c.length() == 6) {
-      unsigned long v = strtoul(c.c_str(), nullptr, 16);
-      s_cfg->rgb_r = (uint8_t)((v >> 16) & 0xFF);
-      s_cfg->rgb_g = (uint8_t)((v >> 8) & 0xFF);
-      s_cfg->rgb_b = (uint8_t)(v & 0xFF);
-    }
+  uint32_t v = 0;
+  if (s_srv.hasArg("color") && parse_hex24(s_srv.arg("color"), v)) {
+    s_cfg->rgb_r = (uint8_t)((v >> 16) & 0xFFu);
+    s_cfg->rgb_g = (uint8_t)((v >> 8) & 0xFFu);
+    s_cfg->rgb_b = (uint8_t)(v & 0xFFu);
   }
   if (s_srv.hasArg("pin")) {
     int p = s_srv.arg("pin").toInt();
     if (p >= 1 && p <= 48) s_cfg->rgb_pin = (uint8_t)p;
   }
+  if (s_srv.hasArg("c_ready") && parse_hex24(s_srv.arg("c_ready"), v)) s_cfg->rgb_col_ready = v;
+  if (s_srv.hasArg("c_print") && parse_hex24(s_srv.arg("c_print"), v)) s_cfg->rgb_col_print = v;
+  if (s_srv.hasArg("c_nousb") && parse_hex24(s_srv.arg("c_nousb"), v)) s_cfg->rgb_col_nousb = v;
+  if (s_srv.hasArg("c_ap")    && parse_hex24(s_srv.arg("c_ap"),    v)) s_cfg->rgb_col_ap    = v;
+  if (s_srv.hasArg("c_wifi")  && parse_hex24(s_srv.arg("c_wifi"),  v)) s_cfg->rgb_col_wifi  = v;
+  if (s_srv.hasArg("c_err")   && parse_hex24(s_srv.arg("c_err"),   v)) s_cfg->rgb_col_error = v;
 
   rgb_led_apply_config(s_cfg);
+
+  if (s_srv.hasArg("preview") && parse_hex24(s_srv.arg("preview"), v)) {
+    rgb_led_preview((uint8_t)((v >> 16) & 0xFFu), (uint8_t)((v >> 8) & 0xFFu), (uint8_t)(v & 0xFFu), 1600);
+  }
 
   bool persist = !(s_srv.hasArg("save") && s_srv.arg("save") == "0");
   if (persist) {
@@ -336,17 +370,17 @@ static void handle_rgb() {
                rgb_mode_to_str(s_cfg->rgb_mode), s_cfg->rgb_brightness,
                s_cfg->rgb_r, s_cfg->rgb_g, s_cfg->rgb_b, s_cfg->rgb_pin);
   }
-  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Da cap nhat den RGB!\"}");
+  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"RGB LED settings updated.\"}");
 }
 
 static void handle_identify() {
   rgb_led_identify(2600);
   log_printf(TAG, "RGB Identify flash triggered from Web UI");
-  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Dang nhay den RGB!\"}");
+  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Flashing RGB LED!\"}");
 }
 
 static void handle_reboot() {
-  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Dang khoi dong lai ESP32-S3...\"}");
+  s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Rebooting ESP32-S3...\"}");
   s_reboot_pending = true;
   s_reboot_at = millis() + 1000;
 }

@@ -14,12 +14,27 @@ static uint8_t s_g = 140;
 static uint8_t s_b = 255;
 static uint8_t s_pin = 48;
 
+static uint32_t s_col_ready = RGB_DEF_READY;
+static uint32_t s_col_print = RGB_DEF_PRINT;
+static uint32_t s_col_nousb = RGB_DEF_NOUSB;
+static uint32_t s_col_ap    = RGB_DEF_AP;
+static uint32_t s_col_wifi  = RGB_DEF_WIFI;
+static uint32_t s_col_error = RGB_DEF_ERROR;
+
 static uint8_t s_last_r = 255;
 static uint8_t s_last_g = 255;
 static uint8_t s_last_b = 255;
 static bool s_force_write = true;
 static uint32_t s_last_tick_ms = 0;
 static volatile uint32_t s_identify_until_ms = 0;
+static volatile uint32_t s_preview_until_ms = 0;
+static uint8_t s_prev_r = 0, s_prev_g = 0, s_prev_b = 0;
+
+static inline void unpack_rgb(uint32_t c, uint8_t &r, uint8_t &g, uint8_t &b) {
+  r = (uint8_t)((c >> 16) & 0xFFu);
+  g = (uint8_t)((c >> 8) & 0xFFu);
+  b = (uint8_t)(c & 0xFFu);
+}
 
 static void write_raw(uint8_t pin, uint8_t r, uint8_t g, uint8_t b) {
   if (!s_force_write && r == s_last_r && g == s_last_g && b == s_last_b) {
@@ -35,22 +50,18 @@ static void write_raw(uint8_t pin, uint8_t r, uint8_t g, uint8_t b) {
 static uint8_t scale_chan(uint8_t val, uint8_t bri_pct) {
   if (val == 0 || bri_pct == 0) return 0;
   uint32_t v = ((uint32_t)val * (uint32_t)bri_pct + 50u) / 100u;
-  if (v == 0) v = 1; // keep dimly visible at low brightness (1..10%)
+  if (v == 0) v = 1;
   if (v > 255u) v = 255u;
   return (uint8_t)v;
 }
 
-// Triangle wave 0..255 with given period in ms
 static uint8_t tri_wave(uint32_t now_ms, uint32_t period_ms) {
   uint32_t phase = now_ms % period_ms;
   uint32_t half = period_ms / 2u;
-  if (phase < half) {
-    return (uint8_t)((phase * 255u) / half);
-  }
+  if (phase < half) return (uint8_t)((phase * 255u) / half);
   return (uint8_t)(((period_ms - phase) * 255u) / half);
 }
 
-// Smooth HSV (h = 0..359) to RGB (full saturation & value)
 static void hue_to_rgb(uint16_t h, uint8_t &r, uint8_t &g, uint8_t &b) {
   h %= 360u;
   uint16_t region = h / 60u;
@@ -75,7 +86,6 @@ void rgb_led_apply_config(const AppConfig *cfg) {
   if (!cfg) return;
   uint8_t new_pin = (cfg->rgb_pin > 0 && cfg->rgb_pin <= 48) ? cfg->rgb_pin : 48;
   if (new_pin != s_pin) {
-    // Turn off LED on previous GPIO before switching
     rgbLedWrite(s_pin, 0, 0, 0);
     s_pin = new_pin;
   }
@@ -84,6 +94,12 @@ void rgb_led_apply_config(const AppConfig *cfg) {
   s_r = cfg->rgb_r;
   s_g = cfg->rgb_g;
   s_b = cfg->rgb_b;
+  s_col_ready = cfg->rgb_col_ready;
+  s_col_print = cfg->rgb_col_print;
+  s_col_nousb = cfg->rgb_col_nousb;
+  s_col_ap    = cfg->rgb_col_ap;
+  s_col_wifi  = cfg->rgb_col_wifi;
+  s_col_error = cfg->rgb_col_error;
   s_force_write = true;
 }
 
@@ -92,14 +108,22 @@ void rgb_led_identify(uint32_t duration_ms) {
   s_force_write = true;
 }
 
+void rgb_led_preview(uint8_t r, uint8_t g, uint8_t b, uint32_t duration_ms) {
+  s_prev_r = r;
+  s_prev_g = g;
+  s_prev_b = b;
+  s_preview_until_ms = millis() + duration_ms;
+  s_force_write = true;
+}
+
 void rgb_led_loop(bool ap_mode, bool wifi_ok, bool usb_ok, bool printing, bool error_state) {
   uint32_t now = millis();
   if (!s_force_write && (now - s_last_tick_ms) < 33) {
-    return; // ~30 FPS cap
+    return;
   }
   s_last_tick_ms = now;
 
-  // Priority 1: Identify-Printer flash overrides any mode (including Off)
+  // Priority 1: Identify-Printer flash overrides any mode
   uint32_t id_until = s_identify_until_ms;
   if (id_until != 0 && (int32_t)(id_until - now) > 0) {
     bool on = ((now / 120u) & 1u) == 0;
@@ -109,6 +133,18 @@ void rgb_led_loop(bool ap_mode, bool wifi_ok, bool usb_ok, bool printing, bool e
   }
   if (id_until != 0) {
     s_identify_until_ms = 0;
+    s_force_write = true;
+  }
+
+  // Priority 2: Temporary live color preview while user edits a status color
+  uint32_t prev_until = s_preview_until_ms;
+  if (prev_until != 0 && (int32_t)(prev_until - now) > 0) {
+    uint8_t pbri = s_bri > 0 ? s_bri : 25;
+    write_raw(s_pin, scale_chan(s_prev_r, pbri), scale_chan(s_prev_g, pbri), scale_chan(s_prev_b, pbri));
+    return;
+  }
+  if (prev_until != 0) {
+    s_preview_until_ms = 0;
     s_force_write = true;
   }
 
@@ -122,7 +158,6 @@ void rgb_led_loop(bool ap_mode, bool wifi_ok, bool usb_ok, bool printing, bool e
     r = s_r; g = s_g; b = s_b;
   } else if (s_mode == RGB_BREATHE) {
     uint8_t w = tri_wave(now, 2600);
-    // Floor at 12% so it breathes smoothly without snapping off
     uint16_t f = 30u + ((uint16_t)w * 225u) / 255u;
     r = (uint8_t)(((uint16_t)s_r * f) / 255u);
     g = (uint8_t)(((uint16_t)s_g * f) / 255u);
@@ -131,45 +166,43 @@ void rgb_led_loop(bool ap_mode, bool wifi_ok, bool usb_ok, bool printing, bool e
     uint16_t hue = (uint16_t)((now / 18u) % 360u);
     hue_to_rgb(hue, r, g, b);
   } else {
-    // RGB_STATUS: live printer & Wi-Fi indicator
+    // RGB_STATUS: customizable per-state colors + distinct animation per condition
+    uint8_t br = 0, bg = 0, bb = 0;
     if (printing) {
-      // Fast cyan/blue pulse while actively streaming a print job
+      unpack_rgb(s_col_print, br, bg, bb);
       uint8_t w = tri_wave(now, 700);
       uint16_t f = 60u + ((uint16_t)w * 195u) / 255u;
-      r = 0;
-      g = (uint8_t)((180u * f) / 255u);
-      b = (uint8_t)((255u * f) / 255u);
+      r = (uint8_t)(((uint16_t)br * f) / 255u);
+      g = (uint8_t)(((uint16_t)bg * f) / 255u);
+      b = (uint8_t)(((uint16_t)bb * f) / 255u);
     } else if (error_state) {
-      // Red alert blink (out of paper / printer error)
+      unpack_rgb(s_col_error, br, bg, bb);
       bool on = ((now / 350u) & 1u) == 0;
-      r = on ? 255 : 0;
-      g = on ? 16 : 0;
-      b = 0;
+      r = on ? br : 0;
+      g = on ? bg : 0;
+      b = on ? bb : 0;
     } else if (ap_mode) {
-      // Slow purple breathing in AP Setup mode (HP-AirPrint-Setup)
+      unpack_rgb(s_col_ap, br, bg, bb);
       uint8_t w = tri_wave(now, 2400);
       uint16_t f = 35u + ((uint16_t)w * 220u) / 255u;
-      r = (uint8_t)((160u * f) / 255u);
-      g = (uint8_t)((30u * f) / 255u);
-      b = (uint8_t)((255u * f) / 255u);
+      r = (uint8_t)(((uint16_t)br * f) / 255u);
+      g = (uint8_t)(((uint16_t)bg * f) / 255u);
+      b = (uint8_t)(((uint16_t)bb * f) / 255u);
     } else if (!wifi_ok) {
-      // Yellow blink while connecting/reconnecting to Wi-Fi
+      unpack_rgb(s_col_wifi, br, bg, bb);
       bool on = ((now / 450u) & 1u) == 0;
-      r = on ? 255 : 0;
-      g = on ? 180 : 0;
-      b = 0;
+      r = on ? br : 0;
+      g = on ? bg : 0;
+      b = on ? bb : 0;
     } else if (!usb_ok) {
-      // Warm amber slow breathe when Wi-Fi OK but USB printer not attached
+      unpack_rgb(s_col_nousb, br, bg, bb);
       uint8_t w = tri_wave(now, 3000);
       uint16_t f = 50u + ((uint16_t)w * 205u) / 255u;
-      r = (uint8_t)((255u * f) / 255u);
-      g = (uint8_t)((120u * f) / 255u);
-      b = 0;
+      r = (uint8_t)(((uint16_t)br * f) / 255u);
+      g = (uint8_t)(((uint16_t)bg * f) / 255u);
+      b = (uint8_t)(((uint16_t)bb * f) / 255u);
     } else {
-      // Ready! Calm steady emerald green
-      r = 0;
-      g = 220;
-      b = 65;
+      unpack_rgb(s_col_ready, r, g, b);
     }
   }
 

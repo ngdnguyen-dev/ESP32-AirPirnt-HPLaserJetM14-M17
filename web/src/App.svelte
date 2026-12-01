@@ -14,14 +14,15 @@
   import { loadFiles } from './lib/files.svelte';
   import { loadWork } from './lib/process.svelte';
   import { ui } from './lib/ui.svelte';
+  import { i18n, t } from './lib/i18n.svelte';
 
   const ROUTES = ['printer', 'files', 'process', 'settings'] as const;
   type Route = (typeof ROUTES)[number];
-  const TITLES: Record<Route, string> = {
-    printer: 'Printer',
-    files: 'Files',
-    process: 'Process',
-    settings: 'Settings',
+  const routeTitle = (r: Route): string => {
+    if (r === 'printer') return t('nav_printer');
+    if (r === 'files') return t('nav_files');
+    if (r === 'process') return t('nav_process');
+    return t('nav_settings');
   };
 
   let hash = $state(location.hash);
@@ -55,8 +56,9 @@
   });
 
   $effect(() => {
+    void i18n.lang;
     const name = device.printer?.name;
-    document.title = current ? `${TITLES[current]} · ${name || 'HP AirPrint'}` : name || 'HP AirPrint';
+    document.title = current ? `${routeTitle(current)} · ${name || 'HP AirPrint'}` : name || 'HP AirPrint';
   });
 </script>
 
@@ -66,8 +68,8 @@
     <main>
       {#if narrow}
         <header class="topbar">
-          <a class="icon-btn" href="#/" aria-label="Back to the menu"><ArrowLeft size={20} /></a>
-          <h1>{TITLES[current]}</h1>
+          <a class="icon-btn" href="#/" aria-label={t('nav_back')}><ArrowLeft size={20} /></a>
+          <h1>{routeTitle(current)}</h1>
         </header>
       {/if}
       <div class="content">

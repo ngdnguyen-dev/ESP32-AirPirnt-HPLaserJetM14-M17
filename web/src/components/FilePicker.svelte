@@ -4,6 +4,7 @@
   import Modal from './Modal.svelte';
   import { addFile, files, isSupported, thumbUrl, type StoredFile } from '../lib/files.svelte';
   import { toast } from '../lib/ui.svelte';
+  import { t } from '../lib/i18n.svelte';
 
   let {
     title,
@@ -48,7 +49,7 @@
 <Modal {title} onclose={() => finish([])} wide>
   <div class="pick">
     {#if !files.list.length}
-      <p class="muted empty">No files yet: upload one.</p>
+      <p class="muted empty">{t('fp_empty')}</p>
     {/if}
     <ul>
       {#each files.list as f (f.id)}
@@ -64,14 +65,14 @@
   </div>
   <input bind:this={input} type="file" accept="application/pdf,image/*" multiple={multi} hidden onchange={upload} />
   {#snippet footer()}
-    <button class="btn" onclick={() => input.click()}><Upload size={17} /> Upload</button>
+    <button class="btn" onclick={() => input.click()}><Upload size={17} /> {t('fl_upload')}</button>
     <span class="grow"></span>
     {#if multi}
       <button
         class="btn primary"
         disabled={!chosen.length}
         onclick={() => finish(chosen.map((id) => files.list.find((f) => f.id === id)).filter((f): f is StoredFile => !!f))}
-        >Add {chosen.length || ''}</button
+        >{t('fp_add')} {chosen.length || ''}</button
       >
     {/if}
   {/snippet}

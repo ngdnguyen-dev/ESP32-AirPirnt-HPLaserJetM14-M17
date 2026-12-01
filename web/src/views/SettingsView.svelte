@@ -11,9 +11,11 @@
   import Usb from '@lucide/svelte/icons/usb';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import Zap from '@lucide/svelte/icons/zap';
+  import Languages from '@lucide/svelte/icons/languages';
   import { device, refresh } from '../lib/device.svelte';
   import { formatSize } from '../lib/files.svelte';
   import { toast } from '../lib/ui.svelte';
+  import { i18n, setLang, t } from '../lib/i18n.svelte';
 
   interface ScanNet {
     ssid: string;
@@ -35,16 +37,14 @@
   let rgbBri = $state(25);
   let rgbColor = $state('#008cff');
   let rgbPin = $state(48);
+  let colReady = $state('#00dc41');
+  let colPrint = $state('#00b4ff');
+  let colNousb = $state('#ff8c00');
+  let colAp = $state('#a028ff');
+  let colWifi = $state('#ffc800');
+  let colError = $state('#ff1400');
   let rgbInited = $state(false);
   let rgbTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const RGB_MODES = [
-    { id: 'status', label: 'Status' },
-    { id: 'solid', label: 'Solid' },
-    { id: 'breathe', label: 'Breathe' },
-    { id: 'rainbow', label: 'Rainbow' },
-    { id: 'off', label: 'Off' },
-  ] as const;
 
   const RGB_PRESETS = [
     { hex: '#008cff', title: 'Cyan Blue' },
@@ -61,6 +61,14 @@
 
   const ex = $derived(device.extra);
 
+  const rgbModes = $derived([
+    { id: 'status', label: t('rgb_m_status') },
+    { id: 'solid', label: t('rgb_m_solid') },
+    { id: 'breathe', label: t('rgb_m_breathe') },
+    { id: 'rainbow', label: t('rgb_m_rainbow') },
+    { id: 'off', label: t('rgb_m_off') },
+  ]);
+
   $effect(() => {
     if (ex && !inited) {
       ssid = ex.cfg.wifi_ssid || '';
@@ -73,36 +81,52 @@
       rgbBri = ex.rgb.brightness ?? 25;
       rgbColor = ex.rgb.color || '#008cff';
       rgbPin = ex.rgb.pin ?? 48;
+      if (ex.rgb.status_colors) {
+        colReady = ex.rgb.status_colors.ready || '#00dc41';
+        colPrint = ex.rgb.status_colors.print || '#00b4ff';
+        colNousb = ex.rgb.status_colors.nousb || '#ff8c00';
+        colAp = ex.rgb.status_colors.ap || '#a028ff';
+        colWifi = ex.rgb.status_colors.wifi || '#ffc800';
+        colError = ex.rgb.status_colors.error || '#ff1400';
+      }
       rgbInited = true;
     }
   });
 
-  async function pushRgb(save: boolean, notify = false) {
+  async function pushRgb(save: boolean, opts: { notify?: boolean; preview?: string; resetColors?: boolean } = {}) {
     try {
-      const body = new URLSearchParams({
+      const params: Record<string, string> = {
         mode: rgbMode,
         brightness: String(rgbBri),
         color: rgbColor,
         pin: String(rgbPin),
+        c_ready: colReady,
+        c_print: colPrint,
+        c_nousb: colNousb,
+        c_ap: colAp,
+        c_wifi: colWifi,
+        c_err: colError,
         save: save ? '1' : '0',
-      });
-      const r = await fetch('/api/rgb', { method: 'POST', body });
+      };
+      if (opts.preview) params.preview = opts.preview;
+      if (opts.resetColors) params.reset_colors = '1';
+      const r = await fetch('/api/rgb', { method: 'POST', body: new URLSearchParams(params) });
       const js = await r.json();
       if (!r.ok || !js.ok) throw new Error(js.message || `HTTP ${r.status}`);
-      if (notify) toast('RGB LED saved', 'ok');
+      if (opts.notify) toast(opts.resetColors ? t('rgb_reset_done') : t('rgb_saved'), 'ok');
     } catch (e) {
-      if (notify) toast(`RGB error: ${(e as Error).message}`, 'error');
+      if (opts.notify) toast(`${t('rgb_err')}: ${(e as Error).message}`, 'error');
     }
   }
 
-  function previewRgbDebounced() {
+  function previewRgbDebounced(previewHex?: string) {
     clearTimeout(rgbTimer);
-    rgbTimer = setTimeout(() => pushRgb(false, false), 60);
+    rgbTimer = setTimeout(() => pushRgb(false, { preview: previewHex }), 60);
   }
 
   function setRgbMode(m: string) {
     rgbMode = m;
-    pushRgb(true, false);
+    pushRgb(true);
   }
 
   function pickPreset(hex: string) {
@@ -110,12 +134,22 @@
     if (rgbMode === 'status' || rgbMode === 'off' || rgbMode === 'rainbow') {
       rgbMode = 'solid';
     }
-    pushRgb(true, false);
+    pushRgb(true);
   }
 
   function setRgbPin(p: number) {
     rgbPin = p;
-    pushRgb(true, true);
+    pushRgb(true, { notify: true });
+  }
+
+  function resetStatusColors() {
+    colReady = '#00dc41';
+    colPrint = '#00b4ff';
+    colNousb = '#ff8c00';
+    colAp = '#a028ff';
+    colWifi = '#ffc800';
+    colError = '#ff1400';
+    pushRgb(true, { notify: true, resetColors: true });
   }
 
   async function scanWifi() {
@@ -124,9 +158,9 @@
       const r = await fetch('/api/scan', { cache: 'no-store' });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       nets = await r.json();
-      toast(`Found ${nets.length} Wi-Fi network${nets.length === 1 ? '' : 's'}`, 'ok');
+      toast(t('st_found_wifi', { n: nets.length }), 'ok');
     } catch (e) {
-      toast(`Scan failed: ${(e as Error).message}`, 'error');
+      toast(`${t('st_scan_fail')}: ${(e as Error).message}`, 'error');
     } finally {
       scanning = false;
     }
@@ -134,7 +168,7 @@
 
   async function saveConfig(ev: Event) {
     ev.preventDefault();
-    if (!ssid.trim()) return toast('Enter a Wi-Fi SSID', 'error');
+    if (!ssid.trim()) return toast(t('st_enter_ssid'), 'error');
     saving = true;
     try {
       const body = new URLSearchParams({
@@ -146,23 +180,23 @@
       const r = await fetch('/api/config', { method: 'POST', body });
       const js = await r.json();
       if (!r.ok || !js.ok) throw new Error(js.message || `HTTP ${r.status}`);
-      toast(js.message || 'Saved! ESP32-S3 is rebooting…', 'ok', [], 8000);
+      toast(t('st_saved_rebooting'), 'ok', [], 8000);
     } catch (e) {
-      toast(`Save error: ${(e as Error).message}`, 'error');
+      toast(`${t('st_save_err')}: ${(e as Error).message}`, 'error');
     } finally {
       saving = false;
     }
   }
 
-  async function postAction(url: string, label: string) {
+  async function postAction(url: string, okMsg: string, failMsg: string) {
     try {
       const r = await fetch(url, { method: 'POST' });
       const js = await r.json();
-      toast(js.message || label, js.ok ? 'ok' : 'error');
+      toast(js.ok ? okMsg : failMsg, js.ok ? 'ok' : 'error');
       setTimeout(refresh, 500);
       setTimeout(loadLogs, 600);
     } catch (e) {
-      toast(`${label}: ${(e as Error).message}`, 'error');
+      toast(`${failMsg}: ${(e as Error).message}`, 'error');
     }
   }
 
@@ -196,22 +230,39 @@
 </script>
 
 <div class="grid">
+  <section class="card card-pad full lang-card">
+    <div class="row wrap" style="gap:12px">
+      <div class="grow">
+        <h2 style="display:flex;align-items:center;gap:8px;margin:0 0 3px">
+          <Languages size={18} /> {t('st_lang_title')}
+        </h2>
+        <span class="muted small">{t('st_lang_hint')}</span>
+      </div>
+      <div class="pills">
+        <button type="button" class="pill" class:on={i18n.lang === 'vi'} onclick={() => setLang('vi')}>
+          Tiếng Việt
+        </button>
+        <button type="button" class="pill" class:on={i18n.lang === 'en'} onclick={() => setLang('en')}>
+          English
+        </button>
+      </div>
+    </div>
+  </section>
+
   <section class="card card-pad">
     <div class="row wrap head">
-      <h2 class="grow"><Wifi size={18} /> Wi-Fi &amp; AirPrint</h2>
+      <h2 class="grow"><Wifi size={18} /> {t('st_wifi_title')}</h2>
       <button class="btn" onclick={scanWifi} disabled={scanning}>
         {#if scanning}<LoaderCircle size={16} class="spin" />{:else}<RefreshCw size={16} />{/if}
-        Scan Wi-Fi
+        {t('st_scan_wifi')}
       </button>
     </div>
 
     {#if ex?.net.ap_mode}
-      <p class="banner warn">
-        Setup AP mode active (<b>HP-AirPrint-Setup</b> · {ex.net.ip}). Pick your 2.4 GHz Wi-Fi below and save.
-      </p>
+      <p class="banner warn">{t('st_ap_banner', { ip: ex.net.ip })}</p>
     {:else if ex}
       <p class="muted small" style="margin-bottom:12px">
-        Connected to <b>{ex.net.ssid}</b> · IP <b>{ex.net.ip}</b> ({ex.net.rssi} dBm) · AirPrint URI:
+        {t('st_sta_info', { ssid: ex.net.ssid, ip: ex.net.ip, rssi: ex.net.rssi })}
         <code>ipp://{ex.net.ip}:631/ipp/print</code>
       </p>
     {/if}
@@ -226,7 +277,7 @@
             onclick={() => (ssid = n.ssid)}
           >
             <span class="ellipsis"><b>{n.ssid}</b></span>
-            <span class="muted small">{n.rssi} dBm{n.open ? ' · Open' : ''}</span>
+            <span class="muted small">{n.rssi} dBm{n.open ? ` · ${t('st_open_net')}` : ''}</span>
           </button>
         {/each}
       </div>
@@ -234,84 +285,79 @@
 
     <form class="form" onsubmit={saveConfig}>
       <div class="field">
-        <span class="label">Wi-Fi SSID (2.4 GHz)</span>
-        <input class="input" bind:value={ssid} required placeholder="Your router Wi-Fi name" />
+        <span class="label">{t('st_ssid_label')}</span>
+        <input class="input" bind:value={ssid} required placeholder={t('st_ssid_ph')} />
       </div>
       <div class="field">
-        <span class="label">Wi-Fi Password</span>
-        <input
-          class="input"
-          type="password"
-          bind:value={pass}
-          placeholder="Leave blank to keep existing password (or for open Wi-Fi)"
-        />
+        <span class="label">{t('st_pass_label')}</span>
+        <input class="input" type="password" bind:value={pass} placeholder={t('st_pass_ph')} />
       </div>
       <div class="field">
-        <span class="label">AirPrint Printer Name</span>
+        <span class="label">{t('st_name_label')}</span>
         <input class="input" bind:value={name} required placeholder="HP LaserJet M15a (ESP32)" />
       </div>
       <div class="field">
-        <span class="label">Hostname (.local)</span>
+        <span class="label">{t('st_host_label')}</span>
         <input class="input" bind:value={host} required placeholder="hp-airprint" />
       </div>
       <div class="row wrap" style="margin-top:4px">
         <button class="btn primary" type="submit" disabled={saving}>
           {#if saving}<LoaderCircle size={17} class="spin" />{:else}<Save size={17} />{/if}
-          Save &amp; Reboot
+          {t('st_save_reboot')}
         </button>
-        <span class="muted small">Hold BOOT button (GPIO 0) 5s to reset Wi-Fi back to AP setup.</span>
+        <span class="muted small">{t('st_boot_hint')}</span>
       </div>
     </form>
   </section>
 
   <section class="card card-pad">
     <div class="row wrap head">
-      <h2 class="grow"><Usb size={18} /> USB &amp; AirPrint Diagnostics</h2>
+      <h2 class="grow"><Usb size={18} /> {t('st_diag_title')}</h2>
     </div>
     {#if ex}
       <dl class="specs">
-        <div><dt>USB Device</dt><dd>{ex.usb.connected ? `${ex.usb.vid_pid} · ${ex.usb.product || 'Unknown'}` : 'Not connected'}</dd></div>
-        <div><dt>Serial</dt><dd>{ex.usb.serial || '—'}</dd></div>
-        <div><dt>USB Channel</dt><dd>{ex.usb.ipp_channels} channel(s) {ex.usb.interfaces ? `(${ex.usb.interfaces})` : ''}</dd></div>
+        <div><dt>{t('st_usb_dev')}</dt><dd>{ex.usb.connected ? `${ex.usb.vid_pid} · ${ex.usb.product || 'Unknown'}` : t('st_not_connected')}</dd></div>
+        <div><dt>{t('st_serial')}</dt><dd>{ex.usb.serial || '—'}</dd></div>
+        <div><dt>{t('st_usb_ch')}</dt><dd>{ex.usb.ipp_channels} {t('st_channel_unit')} {ex.usb.interfaces ? `(${ex.usb.interfaces})` : ''}</dd></div>
         <div><dt>URF / DPI</dt><dd>{ex.ipp.urf || '—'} ({ex.ipp.preferred_dpi} dpi)</dd></div>
         <div><dt>PDLs</dt><dd class="wrap-all">{ex.ipp.pdl || '—'}</dd></div>
         <div><dt>UUID</dt><dd class="wrap-all">{ex.ipp.uuid || '—'}</dd></div>
-        <div><dt>Print traffic</dt><dd>{ex.proxy.print_requests} print jobs · {formatSize(ex.proxy.bytes_sent)} · {ex.proxy.total_requests} IPP req ({ex.proxy.errors} err)</dd></div>
-        <div><dt>ESP32-S3 System</dt><dd>Free RAM {Math.round(ex.sys.free_heap / 1024)} KB · Uptime {Math.floor(ex.sys.uptime_s / 60)}m {ex.sys.uptime_s % 60}s</dd></div>
+        <div><dt>{t('st_traffic')}</dt><dd>{t('st_traffic_fmt', { jobs: ex.proxy.print_requests, bytes: formatSize(ex.proxy.bytes_sent), req: ex.proxy.total_requests, err: ex.proxy.errors })}</dd></div>
+        <div><dt>{t('st_sys')}</dt><dd>{t('st_sys_fmt', { ram: Math.round(ex.sys.free_heap / 1024), m: Math.floor(ex.sys.uptime_s / 60), s: ex.sys.uptime_s % 60 })}</dd></div>
       </dl>
       {#if ex.usb.ieee1284}
         <p class="muted small wrap-all" style="margin-top:10px"><b>IEEE 1284:</b> {ex.usb.ieee1284}</p>
       {/if}
     {:else}
-      <p class="muted">Loading device info…</p>
+      <p class="muted">{t('st_loading')}</p>
     {/if}
 
     <div class="row wrap" style="margin-top:16px">
-      <button class="btn" onclick={() => postAction('/api/probe', 'Re-probe USB')}>
-        <RefreshCw size={16} /> Re-probe USB
+      <button class="btn" onclick={() => postAction('/api/probe', t('st_reprobe_ok'), t('st_reprobe_fail'))}>
+        <RefreshCw size={16} /> {t('st_reprobe')}
       </button>
-      <button class="btn" onclick={() => postAction('/api/usbreset', 'USB Soft Reset')}>
-        <RotateCcw size={16} /> USB Soft Reset
+      <button class="btn" onclick={() => postAction('/api/usbreset', t('st_usb_reset_ok'), t('st_usb_reset_fail'))}>
+        <RotateCcw size={16} /> {t('st_usb_reset')}
       </button>
-      <button class="btn danger" onclick={() => postAction('/api/reboot', 'Reboot')}>
-        <Power size={16} /> Reboot ESP32
+      <button class="btn danger" onclick={() => postAction('/api/reboot', t('st_rebooting'), t('st_reboot'))}>
+        <Power size={16} /> {t('st_reboot')}
       </button>
     </div>
   </section>
 
   <section class="card card-pad full">
     <div class="row wrap head">
-      <h2 class="grow"><Sparkles size={18} /> Onboard RGB LED</h2>
-      <button class="btn" onclick={() => postAction('/api/identify', 'Identify LED')}>
-        <Zap size={15} /> Flash Identify
+      <h2 class="grow"><Sparkles size={18} /> {t('rgb_title')}</h2>
+      <button class="btn" onclick={() => postAction('/api/identify', t('rgb_flashing'), t('rgb_err'))}>
+        <Zap size={15} /> {t('rgb_flash')}
       </button>
     </div>
 
     <div class="rgb-layout">
       <div class="field">
-        <span class="label">LED Mode</span>
+        <span class="label">{t('rgb_mode')}</span>
         <div class="pills">
-          {#each RGB_MODES as m}
+          {#each rgbModes as m}
             <button
               type="button"
               class="pill"
@@ -324,7 +370,7 @@
 
       <div class="field">
         <div class="row">
-          <span class="label grow">Brightness</span>
+          <span class="label grow">{t('rgb_brightness')}</span>
           <span class="small muted"><b>{rgbBri}%</b></span>
         </div>
         <input
@@ -334,13 +380,13 @@
           max="100"
           step="1"
           bind:value={rgbBri}
-          oninput={previewRgbDebounced}
-          onchange={() => pushRgb(true, false)}
+          oninput={() => previewRgbDebounced()}
+          onchange={() => pushRgb(true)}
         />
       </div>
 
       <div class="field">
-        <span class="label">Color (Solid / Breathe)</span>
+        <span class="label">{t('rgb_color')}</span>
         <div class="row wrap" style="gap:8px">
           <input
             class="color-pick"
@@ -350,7 +396,7 @@
               if (rgbMode !== 'solid' && rgbMode !== 'breathe') rgbMode = 'solid';
               previewRgbDebounced();
             }}
-            onchange={() => pushRgb(true, false)}
+            onchange={() => pushRgb(true)}
           />
           {#each RGB_PRESETS as c}
             <button
@@ -368,35 +414,123 @@
       </div>
 
       <div class="field">
-        <span class="label">ESP32-S3 RGB Pin</span>
+        <span class="label">{t('rgb_pin')}</span>
         <div class="pills">
-          <button type="button" class="pill" class:on={rgbPin === 48} onclick={() => setRgbPin(48)}>GPIO 48 (Default)</button>
-          <button type="button" class="pill" class:on={rgbPin === 38} onclick={() => setRgbPin(38)}>GPIO 38 (v1.1)</button>
+          <button type="button" class="pill" class:on={rgbPin === 48} onclick={() => setRgbPin(48)}>{t('rgb_pin_def')}</button>
+          <button type="button" class="pill" class:on={rgbPin === 38} onclick={() => setRgbPin(38)}>{t('rgb_pin_v11')}</button>
         </div>
       </div>
     </div>
 
-    {#if rgbMode === 'status'}
-      <div class="legend small muted">
-        <span><i class="dot" style="background:#00dc41"></i> Ready</span>
-        <span><i class="dot" style="background:#00b4ff"></i> Printing</span>
-        <span><i class="dot" style="background:#ff8c00"></i> USB Unplugged</span>
-        <span><i class="dot" style="background:#a028ff"></i> AP Setup</span>
-        <span><i class="dot" style="background:#ff2000"></i> Out of Paper / Error</span>
+    <div class="status-colors">
+      <div class="row wrap" style="margin-bottom:8px;gap:8px">
+        <div class="grow">
+          <span class="label">{t('rgb_status_colors_title')}</span>
+          <div class="muted small">{t('rgb_status_colors_hint')}</div>
+        </div>
+        <button type="button" class="btn ghost small" onclick={resetStatusColors}>
+          <RotateCcw size={14} /> {t('rgb_reset_colors')}
+        </button>
       </div>
-    {/if}
+
+      <div class="sc-grid">
+        <label class="sc-item">
+          <input
+            class="color-pick"
+            type="color"
+            bind:value={colReady}
+            oninput={() => previewRgbDebounced(colReady)}
+            onchange={() => pushRgb(true, { preview: colReady })}
+          />
+          <span class="sc-txt">
+            <b>{t('rgb_st_ready')}</b>
+            <code class="small">{colReady.toUpperCase()}</code>
+          </span>
+        </label>
+
+        <label class="sc-item">
+          <input
+            class="color-pick"
+            type="color"
+            bind:value={colPrint}
+            oninput={() => previewRgbDebounced(colPrint)}
+            onchange={() => pushRgb(true, { preview: colPrint })}
+          />
+          <span class="sc-txt">
+            <b>{t('rgb_st_print')}</b>
+            <code class="small">{colPrint.toUpperCase()}</code>
+          </span>
+        </label>
+
+        <label class="sc-item">
+          <input
+            class="color-pick"
+            type="color"
+            bind:value={colError}
+            oninput={() => previewRgbDebounced(colError)}
+            onchange={() => pushRgb(true, { preview: colError })}
+          />
+          <span class="sc-txt">
+            <b>{t('rgb_st_error')}</b>
+            <code class="small">{colError.toUpperCase()}</code>
+          </span>
+        </label>
+
+        <label class="sc-item">
+          <input
+            class="color-pick"
+            type="color"
+            bind:value={colNousb}
+            oninput={() => previewRgbDebounced(colNousb)}
+            onchange={() => pushRgb(true, { preview: colNousb })}
+          />
+          <span class="sc-txt">
+            <b>{t('rgb_st_nousb')}</b>
+            <code class="small">{colNousb.toUpperCase()}</code>
+          </span>
+        </label>
+
+        <label class="sc-item">
+          <input
+            class="color-pick"
+            type="color"
+            bind:value={colAp}
+            oninput={() => previewRgbDebounced(colAp)}
+            onchange={() => pushRgb(true, { preview: colAp })}
+          />
+          <span class="sc-txt">
+            <b>{t('rgb_st_ap')}</b>
+            <code class="small">{colAp.toUpperCase()}</code>
+          </span>
+        </label>
+
+        <label class="sc-item">
+          <input
+            class="color-pick"
+            type="color"
+            bind:value={colWifi}
+            oninput={() => previewRgbDebounced(colWifi)}
+            onchange={() => pushRgb(true, { preview: colWifi })}
+          />
+          <span class="sc-txt">
+            <b>{t('rgb_st_wifi')}</b>
+            <code class="small">{colWifi.toUpperCase()}</code>
+          </span>
+        </label>
+      </div>
+    </div>
   </section>
 
   <section class="card card-pad full">
     <div class="row wrap head">
-      <h2 class="grow"><Terminal size={18} /> Live Logs</h2>
+      <h2 class="grow"><Terminal size={18} /> {t('st_logs_title')}</h2>
       <label class="row small muted" style="cursor:pointer">
-        <input type="checkbox" bind:checked={autoLog} /> Auto-refresh
+        <input type="checkbox" bind:checked={autoLog} /> {t('st_auto_refresh')}
       </label>
-      <button class="btn" onclick={loadLogs}><RefreshCw size={15} /> Refresh</button>
-      <button class="btn ghost" onclick={clearLogs}><Trash2 size={15} /> Clear</button>
+      <button class="btn" onclick={loadLogs}><RefreshCw size={15} /> {t('st_refresh')}</button>
+      <button class="btn ghost" onclick={clearLogs}><Trash2 size={15} /> {t('st_clear')}</button>
     </div>
-    <pre class="logs" bind:this={logsEl}>{logs || '(No logs yet)'}</pre>
+    <pre class="logs" bind:this={logsEl}>{logs || t('st_no_logs')}</pre>
   </section>
 </div>
 
@@ -497,6 +631,7 @@
     border: 1px solid var(--border);
     background: var(--surface-2);
     cursor: pointer;
+    flex: none;
   }
   .swatch {
     width: 24px;
@@ -510,24 +645,40 @@
     border-color: var(--text);
     transform: scale(1.12);
   }
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 14px;
-    margin-top: 14px;
-    padding-top: 10px;
+  .status-colors {
+    margin-top: 16px;
+    padding-top: 14px;
     border-top: 1px solid var(--border);
   }
-  .legend span {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
+  .sc-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
   }
-  .dot {
-    display: inline-block;
-    width: 9px;
-    height: 9px;
-    border-radius: 999px;
+  .sc-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    cursor: pointer;
+  }
+  .sc-item:hover {
+    border-color: var(--accent);
+  }
+  .sc-txt {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    font-size: 0.84rem;
+  }
+  .sc-txt b {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .specs {
     display: grid;
@@ -577,9 +728,17 @@
     .rgb-layout {
       grid-template-columns: 1fr;
     }
+    .sc-grid {
+      grid-template-columns: repeat(2, 1fr);
+    }
     .specs > div {
       grid-template-columns: 1fr;
       gap: 2px;
+    }
+  }
+  @media (max-width: 540px) {
+    .sc-grid {
+      grid-template-columns: 1fr;
     }
   }
 </style>

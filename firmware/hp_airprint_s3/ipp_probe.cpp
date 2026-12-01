@@ -140,7 +140,7 @@ bool ipp_probe_printer() {
 // Low-toner crisp A4 600 dpi PWG_RASTER test page sent 1-way over USB IF 0!
 bool ipp_send_test_page(String &err_msg) {
   if (!usb_ipp_has_ipp_channels()) {
-    err_msg = "May in chua ket noi cong USB OTG";
+    err_msg = "USB printer not connected";
     return false;
   }
 
@@ -150,7 +150,7 @@ bool ipp_send_test_page(String &err_msg) {
 
   int ch = usb_ipp_acquire(15000);
   if (ch < 0) {
-    err_msg = "May in dang ban in trang khac";
+    err_msg = "Printer is busy";
     return false;
   }
 
@@ -160,7 +160,7 @@ bool ipp_send_test_page(String &err_msg) {
   if (!row || !enc || !out) {
     free(row); free(enc); free(out);
     usb_ipp_release(ch);
-    err_msg = "Thieu RAM khi tao trang in thu";
+    err_msg = "Out of RAM while building test page";
     return false;
   }
 
@@ -284,10 +284,10 @@ bool ipp_send_test_page(String &err_msg) {
 
   if (ok) {
     log_printf(TAG, "Test page sent cleanly (%u B in %u ms)", total_sent, millis() - t0);
-    err_msg = "Da gui trang in thu A4 600dpi sang may in!";
+    err_msg = "Test page (A4 600 dpi) sent to printer!";
   } else {
     log_printf(TAG, "Test page USB write failed");
-    err_msg = "Loi gui du lieu USB sang may in";
+    err_msg = "USB write failed while sending test page";
   }
   return ok;
 }

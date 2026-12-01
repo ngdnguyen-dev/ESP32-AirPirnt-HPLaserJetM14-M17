@@ -25,6 +25,7 @@
   } from '../lib/files.svelte';
   import { addFilesToWork, exportPdf, pageItems } from '../lib/process.svelte';
   import { go, openPrint, openViewer, toast } from '../lib/ui.svelte';
+  import { i18n, pluralFiles, pluralPages, t } from '../lib/i18n.svelte';
 
   let filter = $state<'all' | 'scan' | 'upload' | 'process'>('all');
   let menu = $state('');
@@ -63,9 +64,9 @@
   function dayLabel(d: Date): string {
     const today = new Date();
     const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
-    if (d.toDateString() === today.toDateString()) return 'Today';
-    if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
-    return d.toLocaleDateString(undefined, {
+    if (d.toDateString() === today.toDateString()) return t('fl_today');
+    if (d.toDateString() === yesterday.toDateString()) return t('fl_yesterday');
+    return d.toLocaleDateString(i18n.lang === 'vi' ? 'vi-VN' : 'en-US', {
       weekday: 'short',
       day: 'numeric',
       month: 'short',
@@ -98,12 +99,12 @@
     try {
       const f = await exportPdf(pageItems(chosen), { paper: 'original', dpi: 200, fallback: 'a4' }, (d, t) => (progress = d / t));
       stopSelecting();
-      toast(`Saved ${f.name} to Files`, 'ok', [
-        { label: 'Print', run: () => openPrint(f) },
-        { label: 'Download', run: () => download(f.blob, f.name) },
+      toast(t('fl_saved_pdf', { name: f.name }), 'ok', [
+        { label: t('fl_print'), run: () => openPrint(f) },
+        { label: t('fl_download'), run: () => download(f.blob, f.name) },
       ]);
     } catch (e) {
-      toast(`Could not make the PDF: ${(e as Error).message}`, 'error');
+      toast(`${t('fl_pdf_err')}: ${(e as Error).message}`, 'error');
     } finally {
       busy = false;
     }
@@ -111,11 +112,11 @@
 
   async function bulkDelete() {
     const n = chosen.length;
-    if (!confirm(`Delete ${n} file${n === 1 ? '' : 's'} from this browser?`)) return;
+    if (!confirm(t('fl_confirm_del_many', { n }))) return;
     busy = true;
     try {
       for (const f of chosen) await removeFile(f.id);
-      toast(`Deleted ${n} file${n === 1 ? '' : 's'}`);
+      toast(t('fl_deleted_many', { n }));
       stopSelecting();
     } finally {
       busy = false;
@@ -127,7 +128,7 @@
     const arr = Array.from(list);
     for (const file of arr) {
       if (!isSupported(file.type, file.name)) {
-        toast(`${file.name}: only PDFs and images`, 'error');
+        toast(`${file.name}: ${t('fl_only_pdf_img_item')}`, 'error');
         continue;
       }
       uploading++;
@@ -154,28 +155,28 @@
   }
 
   async function del(f: StoredFile) {
-    if (!confirm(`Delete "${f.name}" from this browser?`)) return;
+    if (!confirm(t('fl_confirm_del_one', { name: f.name }))) return;
     await removeFile(f.id);
   }
 
   async function rename(f: StoredFile) {
-    const name = prompt('New name', f.name);
+    const name = prompt(t('fl_new_name'), f.name);
     if (name) await renameFile(f.id, name);
   }
 
   async function toWork(f: StoredFile) {
     const n = await addFilesToWork([f]);
-    toast(`${n} page${n === 1 ? '' : 's'} added to Process`, 'ok', [{ label: 'Open', run: () => go('process') }]);
+    toast(t('fl_added_process', { n }), 'ok', [{ label: t('fl_open'), run: () => go('process') }]);
   }
 
   // the day is in the group's heading
-  function when(t: number): string {
-    return new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  function when(t0: number): string {
+    return new Date(t0).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
   function kind(f: StoredFile): string {
-    if (f.type === 'application/pdf') return `PDF · ${f.pages} page${f.pages === 1 ? '' : 's'}`;
-    return f.dpi ? `${f.source === 'scan' ? 'Scan' : 'Image'} · ${f.dpi} dpi` : 'Image';
+    if (f.type === 'application/pdf') return `PDF · ${pluralPages(f.pages ?? 1)}`;
+    return f.dpi ? `${t('fl_image')} · ${f.dpi} dpi` : t('fl_image');
   }
 </script>
 
@@ -185,7 +186,7 @@
   class="drop"
   class:dragging
   role="region"
-  aria-label="Files"
+  aria-label={t('fl_title')}
   ondragover={(e) => {
     e.preventDefault();
     dragging = true;
@@ -195,22 +196,22 @@
 >
   <div class="head row wrap">
     <div class="grow">
-      <h1>Files</h1>
-      <p class="muted small">Kept in this browser only · {files.list.length} files · {formatSize(total)}</p>
+      <h1>{t('fl_title')}</h1>
+      <p class="muted small">{t('fl_sub')} · {pluralFiles(files.list.length)} · {formatSize(total)}</p>
     </div>
     {#if files.list.length}
       <button class="btn" class:on={selecting} onclick={() => (selecting ? stopSelecting() : (selecting = true))}>
-        {#if selecting}<X size={17} /> Done{:else}<SquareCheck size={17} /> Select{/if}
+        {#if selecting}<X size={17} /> {t('fl_done')}{:else}<SquareCheck size={17} /> {t('fl_select')}{/if}
       </button>
     {/if}
     <button class="btn primary" onclick={() => input.click()}>
-      {#if uploading}<LoaderCircle size={17} class="spin" />{:else}<Upload size={17} />{/if} Upload
+      {#if uploading}<LoaderCircle size={17} class="spin" />{:else}<Upload size={17} />{/if} {t('fl_upload')}
     </button>
     <input bind:this={input} type="file" accept="application/pdf,image/*" multiple hidden onchange={onPick} />
   </div>
 
   <div class="seg filters">
-    {#each [['all', 'All'], ['upload', 'Uploads'], ['process', 'Made here']] as [k, label]}
+    {#each [['all', t('fl_all')], ['upload', t('fl_uploads')], ['process', t('fl_made_here')]] as [k, label]}
       <button class:on={filter === k} onclick={() => (filter = k as typeof filter)}>{label}</button>
     {/each}
   </div>
@@ -221,10 +222,10 @@
     <div class="card empty">
       <Inbox size={40} strokeWidth={1.4} />
       <div>
-        <b>No files yet</b>
-        <p class="small">Upload PDFs or pictures (or drop them here): they stay in this browser ready to print or process.</p>
+        <b>{t('fl_empty_title')}</b>
+        <p class="small">{t('fl_empty_desc')}</p>
       </div>
-      <button class="btn" onclick={() => input.click()}><Upload size={17} /> Upload</button>
+      <button class="btn" onclick={() => input.click()}><Upload size={17} /> {t('fl_upload')}</button>
     </div>
   {:else}
     {#each groups as g (g.key)}
@@ -236,8 +237,8 @@
         class:on={selecting && all}
         class:show={selecting}
         onclick={() => toggleDay(g.files)}
-        aria-label="{all && selecting ? 'Unselect' : 'Select'} all of {g.label}"
-        title="Select the whole day"><Check size={14} /></button
+        aria-label={t('fl_select_day')}
+        title={t('fl_select_day')}><Check size={14} /></button
       >
       <h2>{g.label} <span class="muted small">{g.files.length}</span></h2>
     </div>
@@ -248,7 +249,7 @@
           <button
             class="thumb"
             onclick={() => (selecting ? toggle(f) : openViewer(f))}
-            aria-label={selecting ? `${n ? 'Unselect' : 'Select'} ${f.name}` : `Open ${f.name}`}
+            aria-label={f.name}
             aria-pressed={selecting ? n > 0 : undefined}
           >
             {#if f.thumb}<img src={thumbUrl(f)} alt="" loading="lazy" />{/if}
@@ -264,7 +265,7 @@
               <div class="more">
                 <button
                   class="icon-btn"
-                  aria-label="More actions"
+                  aria-label={t('fl_more_actions')}
                   onclick={(e) => {
                     e.stopPropagation();
                     menu = menu === f.id ? '' : f.id;
@@ -272,17 +273,17 @@
                 >
                 {#if menu === f.id}
                   <div class="menu card" role="menu">
-                    <button onclick={() => toWork(f)}><Layers size={16} /> Add to Process</button>
-                    <button onclick={() => rename(f)}><Pencil size={16} /> Rename</button>
-                    <button class="danger" onclick={() => del(f)}><Trash2 size={16} /> Delete</button>
+                    <button onclick={() => toWork(f)}><Layers size={16} /> {t('fl_add_process')}</button>
+                    <button onclick={() => rename(f)}><Pencil size={16} /> {t('fl_rename')}</button>
+                    <button class="danger" onclick={() => del(f)}><Trash2 size={16} /> {t('fl_delete')}</button>
                   </div>
                 {/if}
               </div>
             </div>
             {#if !selecting}
             <div class="row btns">
-              <button class="btn primary grow" onclick={() => openPrint(f)}><Printer size={16} /> Print</button>
-              <button class="btn" onclick={() => download(f.blob, f.name)} aria-label="Download"><Download size={16} /></button>
+              <button class="btn primary grow" onclick={() => openPrint(f)}><Printer size={16} /> {t('fl_print')}</button>
+              <button class="btn" onclick={() => download(f.blob, f.name)} aria-label={t('fl_download')}><Download size={16} /></button>
             </div>
             {/if}
           </div>
@@ -293,23 +294,23 @@
     {/each}
   {/if}
   {#if dragging}
-    <div class="overlay"><Upload size={36} /> Drop to add</div>
+    <div class="overlay"><Upload size={36} /> {t('fl_drop')}</div>
   {/if}
   {#if selecting}
     <div class="bulk card">
       <div class="grow">
-        <b>{chosen.length} selected</b>
+        <b>{chosen.length} {t('fl_selected')}</b>
         <div class="muted small">
-          {chosen.length ? 'The PDF keeps the order you picked them in.' : 'Tap files to pick them.'}
+          {chosen.length ? t('fl_bulk_hint_picked') : t('fl_bulk_hint_empty')}
         </div>
         {#if busy && progress}<div class="bar"><div style:width={`${progress * 100}%`}></div></div>{/if}
       </div>
       <button class="btn ghost" onclick={selectAll} disabled={busy}>
-        {selected.length && shown.every((f) => selected.includes(f.id)) ? 'None' : 'All'}
+        {selected.length && shown.every((f) => selected.includes(f.id)) ? t('fl_none') : t('fl_all')}
       </button>
-      <button class="btn danger" onclick={bulkDelete} disabled={!chosen.length || busy}><Trash2 size={17} /> Delete</button>
+      <button class="btn danger" onclick={bulkDelete} disabled={!chosen.length || busy}><Trash2 size={17} /> {t('fl_delete')}</button>
       <button class="btn primary" onclick={bulkPdf} disabled={!chosen.length || busy}>
-        {#if busy}<LoaderCircle size={17} class="spin" />{:else}<FileDown size={17} />{/if} Save as PDF
+        {#if busy}<LoaderCircle size={17} class="spin" />{:else}<FileDown size={17} />{/if} {t('fl_save_pdf')}
       </button>
     </div>
   {/if}
