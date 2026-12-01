@@ -177,8 +177,11 @@
   <section class="card card-pad export">
     <div class="field">
       <span class="label">{t('pc_page_size')}</span>
-      <div class="seg">
+      <div class="seg" style="flex-wrap:wrap">
         <button class:on={paper === 'a4'} onclick={() => (paper = 'a4')}>A4</button>
+        <button class:on={paper === 'a5'} onclick={() => (paper = 'a5')}>A5</button>
+        <button class:on={paper === 'a6'} onclick={() => (paper = 'a6')}>A6</button>
+        <button class:on={paper === 'b5'} onclick={() => (paper = 'b5')}>B5</button>
         <button class:on={paper === 'letter'} onclick={() => (paper = 'letter')}>Letter</button>
         <button class:on={paper === 'original'} onclick={() => (paper = 'original')}>{t('pc_as_cropped')}</button>
       </div>

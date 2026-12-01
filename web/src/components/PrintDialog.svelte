@@ -12,6 +12,7 @@
   import {
     defaultPaper,
     MARGINS,
+    PAPER_IDS,
     PAPERS,
     parseRanges,
     place,
@@ -38,7 +39,7 @@
   let loadError = $state('');
   let copies = $state(1);
   let range = $state('');
-  let paper = $state<PaperId>(saved.paper || defaultPaper());
+  let paper = $state<PaperId>(saved.paper && saved.paper in PAPERS ? saved.paper : defaultPaper());
   let orientation = $state<Orientation>('auto');
   // a scan prints at its real size (a copy); anything else fits the page
   // svelte-ignore state_referenced_locally
@@ -224,10 +225,16 @@
           </div>
         {/if}
         <div class="field">
-          <span class="label">{t('pd_paper')}</span>
-          <div class="seg">
-            <button class:on={paper === 'a4'} onclick={() => (paper = 'a4')}>A4</button>
-            <button class:on={paper === 'letter'} onclick={() => (paper = 'letter')}>Letter</button>
+          <div class="row">
+            <span class="label grow">{t('pd_paper')}</span>
+            <span class="small muted">{PAPERS[paper].mm}</span>
+          </div>
+          <div class="paper-pills">
+            {#each PAPER_IDS as pid}
+              <button type="button" class="paper-pill" class:on={paper === pid} onclick={() => (paper = pid)}>
+                {PAPERS[pid].name}
+              </button>
+            {/each}
           </div>
         </div>
         <div class="field">
@@ -361,6 +368,29 @@
   }
   .progress .btn {
     justify-self: start;
+  }
+  .paper-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .paper-pill {
+    padding: 6px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 0.85rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .paper-pill:hover {
+    border-color: var(--accent);
+  }
+  .paper-pill.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-text);
   }
   @media (max-width: 760px) {
     .layout {

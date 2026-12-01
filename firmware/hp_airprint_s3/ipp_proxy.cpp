@@ -744,9 +744,12 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
   r.str(0x44, "media-default", "iso_a4_210x297mm");
   r.str(0x44, "media-ready", "iso_a4_210x297mm");
   r.str(0x44, "media-supported", "iso_a4_210x297mm");
-  r.str(0x44, nullptr, "na_letter_8.5x11in");
   r.str(0x44, nullptr, "iso_a5_148x210mm");
   r.str(0x44, nullptr, "iso_a6_105x148mm");
+  r.str(0x44, nullptr, "jis_b5_182x257mm");
+  r.str(0x44, nullptr, "na_letter_8.5x11in");
+  r.str(0x44, nullptr, "iso_c5_162x229mm");
+  r.str(0x44, nullptr, "iso_dl_110x220mm");
   r.str(0x44, "media-type-supported", "stationery");
   r.str(0x44, "media-source-supported", "main");
   r.str(0x44, nullptr, "auto");
@@ -766,9 +769,12 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
   r.add_media_col("media-col-default", 21000, 29700);
   r.add_media_col("media-col-ready", 21000, 29700);
   r.add_media_col("media-col-database", 21000, 29700); // A4
-  r.add_media_col(nullptr, 21590, 27940);             // US Letter
   r.add_media_col(nullptr, 14800, 21000);             // A5
   r.add_media_col(nullptr, 10500, 14800);             // A6
+  r.add_media_col(nullptr, 18200, 25700);             // JIS B5
+  r.add_media_col(nullptr, 21590, 27940);             // US Letter
+  r.add_media_col(nullptr, 16200, 22900);             // C5 Envelope
+  r.add_media_col(nullptr, 11000, 22000);             // DL Envelope
 
   r.str(0x44, "identify-actions-default", "flash");
   r.str(0x44, "identify-actions-supported", "flash");

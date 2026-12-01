@@ -79,6 +79,14 @@ void pwg_build_sgray8_header(uint8_t hdr[1796],
     media_name = "iso_a5_148x210mm";
   } else if (pt_w >= 288 && pt_w <= 308 && pt_h >= 410 && pt_h <= 430) {
     media_name = "iso_a6_105x148mm";
+  } else if (pt_w >= 506 && pt_w <= 526 && pt_h >= 718 && pt_h <= 738) {
+    media_name = "jis_b5_182x257mm";
+  } else if (pt_w >= 449 && pt_w <= 469 && pt_h >= 639 && pt_h <= 659) {
+    media_name = "iso_c5_162x229mm";
+  } else if (pt_w >= 302 && pt_w <= 322 && pt_h >= 614 && pt_h <= 634) {
+    media_name = "iso_dl_110x220mm";
+  } else if (pt_w >= 287 && pt_w <= 307 && pt_h >= 674 && pt_h <= 694) {
+    media_name = "na_number-10_4.125x9.5in";
   } else if (pt_w >= 602 && pt_w <= 622 && pt_h >= 998 && pt_h <= 1018) {
     media_name = "na_legal_8.5x14in";
   }

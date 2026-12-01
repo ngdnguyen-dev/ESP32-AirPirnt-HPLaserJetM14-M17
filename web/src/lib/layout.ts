@@ -1,14 +1,30 @@
 // Paper sizes and where content goes on the sheet. Units: PostScript points
 // (1/72 in), origin top left, y down.
 
-export type PaperId = 'a4' | 'letter';
+export type PaperId = 'a4' | 'a5' | 'a6' | 'b5' | 'letter' | 'c5' | 'dl';
 export type Fit = 'fit' | 'fill' | 'actual';
 export type Orientation = 'auto' | 'portrait' | 'landscape';
 export type Rotation = 0 | 90 | 180 | 270; // clockwise
 
-export const PAPERS: Record<PaperId, { name: string; w: number; h: number; wIn: number; hIn: number }> = {
-  a4: { name: 'A4', w: (210 / 25.4) * 72, h: (297 / 25.4) * 72, wIn: 210 / 25.4, hIn: 297 / 25.4 },
-  letter: { name: 'Letter', w: 612, h: 792, wIn: 8.5, hIn: 11 },
+const mmPaper = (name: string, wMm: number, hMm: number) => ({
+  name,
+  mm: `${wMm}×${hMm} mm`,
+  w: (wMm / 25.4) * 72,
+  h: (hMm / 25.4) * 72,
+  wIn: wMm / 25.4,
+  hIn: hMm / 25.4,
+});
+
+export const PAPER_IDS: readonly PaperId[] = ['a4', 'a5', 'a6', 'b5', 'letter', 'c5', 'dl'];
+
+export const PAPERS: Record<PaperId, { name: string; mm: string; w: number; h: number; wIn: number; hIn: number }> = {
+  a4: mmPaper('A4', 210, 297),
+  a5: mmPaper('A5', 148, 210),
+  a6: mmPaper('A6', 105, 148),
+  b5: mmPaper('B5', 182, 257),
+  letter: { name: 'Letter', mm: '216×279 mm', w: 612, h: 792, wIn: 8.5, hIn: 11 },
+  c5: mmPaper('C5', 162, 229),
+  dl: mmPaper('DL', 110, 220),
 };
 
 // HP LaserJet Pro M14-M17 printable margins (~4.2 mm = 12 pt)
