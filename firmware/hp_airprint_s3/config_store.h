@@ -3,7 +3,7 @@
 #include <Arduino.h>
 #include <stdint.h>
 
-#define FW_VERSION "1.4.4"
+#define FW_VERSION "1.4.5"
 #define OTA_GITHUB_REPO "ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17"
 
 enum RgbMode : uint8_t {

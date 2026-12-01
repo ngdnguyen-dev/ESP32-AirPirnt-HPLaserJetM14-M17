@@ -667,6 +667,21 @@
         <div><dt>UUID</dt><dd class="wrap-all">{ex.ipp.uuid || '—'}</dd></div>
         <div><dt>{t('st_traffic')}</dt><dd>{t('st_traffic_fmt', { jobs: ex.proxy.print_requests, bytes: formatSize(ex.proxy.bytes_sent), req: ex.proxy.total_requests, err: ex.proxy.errors })}</dd></div>
         <div><dt>{t('st_sys')}</dt><dd>{t('st_sys_fmt', { ram: Math.round(ex.sys.free_heap / 1024), m: Math.floor(ex.sys.uptime_s / 60), s: ex.sys.uptime_s % 60 })}</dd></div>
+        <div>
+          <dt>{t('st_psram')}</dt>
+          <dd>
+            {#if ex.sys.psram_total && ex.sys.psram_total > 0}
+              <span class="psram-dot" aria-hidden="true">●</span>
+              {t('st_psram_fmt', {
+                used: formatSize(Math.max(0, ex.sys.psram_total - (ex.sys.psram_free ?? ex.sys.psram_total))),
+                total: formatSize(ex.sys.psram_total),
+                free: formatSize(ex.sys.psram_free ?? 0),
+              })}
+            {:else}
+              <span class="muted">{t('st_psram_none')}</span>
+            {/if}
+          </dd>
+        </div>
         {#if ex.sys.fw_version}
           <div><dt>Firmware</dt><dd>v{ex.sys.fw_version}{ex.sys.ota_part ? ` (${ex.sys.ota_part})` : ''}{ex.sys.build_date ? ` · ${ex.sys.build_date}` : ''}</dd></div>
         {/if}
@@ -1297,6 +1312,10 @@
     padding: 1px 5px;
     border-radius: 5px;
     background: var(--surface-3);
+  }
+  .psram-dot {
+    color: var(--ok, #16a34a);
+    margin-right: 4px;
   }
   .logs {
     margin: 0;
