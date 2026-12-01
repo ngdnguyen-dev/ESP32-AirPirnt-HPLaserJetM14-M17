@@ -7,9 +7,16 @@
   import { device } from '../lib/device.svelte';
   import { files } from '../lib/files.svelte';
   import { work } from '../lib/process.svelte';
+  import { maybeAutoCheckRelease, otaCheck } from '../lib/ota.svelte';
   import { pluralFiles, pluralPages, t } from '../lib/i18n.svelte';
 
   let { current, home }: { current: string; home: boolean } = $props();
+
+  $effect(() => {
+    if (device.extra?.sys.fw_version && !device.extra.net.ap_mode) {
+      maybeAutoCheckRelease();
+    }
+  });
 
   const printerLine = $derived.by(() => {
     const p = device.printer;
@@ -86,7 +93,12 @@
         <a href={'#/' + it.id} class:on={current === it.id} aria-current={current === it.id ? 'page' : undefined}>
           <span class="ic"><Icon size={home ? 24 : 19} /></span>
           <span class="txt">
-            <span class="label">{it.label}</span>
+            <span class="label">
+              {it.label}
+              {#if it.id === 'settings' && otaCheck.hasUpdate}
+                <span class="upd-pill">{t('ota_gh_new_badge')}</span>
+              {/if}
+            </span>
             <span class="line ellipsis">{home ? it.desc : it.line}</span>
             {#if home}<span class="status ellipsis">{it.line}</span>{/if}
           </span>
@@ -177,6 +189,17 @@
   }
   .label {
     font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .upd-pill {
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--ok-soft);
+    color: var(--ok);
   }
   .line {
     font-size: 0.8rem;

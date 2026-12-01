@@ -56,8 +56,14 @@ cd firmware\hp_airprint_s3
 
 Because the `min_spiffs` partition scheme reserves **two 1.9 MB OTA slots (`app0` & `app1`)**, all future firmware updates can be done wirelessly right from your browser — without unplugging the ESP32-S3 from the printer!
 
+### 2A. 1-Click Online Update from GitHub Releases (Easiest)
+1. Open the Web UI (`http://hp-airprint.local/` or the ESP32-S3 IP) → **Settings** → **Firmware Update (Web OTA)**.
+2. The Web UI automatically checks [**GitHub Releases**](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17/releases/latest) (shows a **New** badge in the sidebar whenever a newer version is published), or click **Check for updates**.
+3. Click **Update Now (1-Click)**. The ESP32-S3 downloads `hp_airprint_s3.ino.bin` directly over HTTPS, verifies the ESP32-S3 app header, flashes the inactive OTA partition (`app0` ↔ `app1`), preserves all NVS settings (Wi-Fi, printer name, RGB LED colors, toner calibration), reboots automatically, and reloads the page.
+
+### 2B. Manual `.bin` Upload (Works on Offline LANs)
 1. Get **`hp_airprint_s3.ino.bin`**:
-   - **Pre-built (easiest):** Download `hp_airprint_s3.ino.bin` directly from [**GitHub Releases (Latest)**](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17/releases/latest) (auto-built and updated on every push to `main` via `.github/workflows/release.yml`).
+   - **Pre-built:** Download `hp_airprint_s3.ino.bin` from [**GitHub Releases (Latest)**](https://github.com/ngdnguyen-dev/ESP32-AirPirnt-HPLaserJetM14-M17/releases/latest) (auto-built on every push to `main` via `.github/workflows/release.yml`).
    - **Or build locally with `arduino-cli`:**
      ```bash
      arduino-cli compile \
@@ -67,9 +73,7 @@ Because the `min_spiffs` partition scheme reserves **two 1.9 MB OTA slots (`app0
      ```
    - **Or Windows PowerShell:** `.\flash.ps1 -ExportBin`
    - **Or Arduino IDE 2.x:** **Sketch → Export Compiled Binary** (`Ctrl+Alt+S`)
-2. Open the Web UI (`http://hp-airprint.local/` or the ESP32-S3 IP) → **Settings** → **Firmware Update (Web OTA)**.
-3. Select **`hp_airprint_s3.ino.bin`** *(do NOT upload `merged.bin` or `bootloader.bin` — the firmware checks the ESP32-S3 app header and safely rejects invalid files)*.
-4. Click **Upload & Update**. The ESP32-S3 flashes the inactive OTA partition (`app0` ↔ `app1`), preserves all NVS settings (Wi-Fi, printer name, RGB LED colors, toner calibration), reboots automatically, and reloads the page.
+2. In **Settings → Firmware Update (Web OTA)**, select **`hp_airprint_s3.ino.bin`** *(do NOT upload `merged.bin` or `bootloader.bin` — the firmware checks the ESP32-S3 app header and safely rejects invalid files)* and click **Upload & Update**.
 
 > **First-time USB flash without installing `arduino-cli`?** Download **`hp_airprint_s3.ino.merged.bin`** from Releases and flash it at address `0x0`:
 > ```bash

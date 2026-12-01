@@ -13,9 +13,13 @@
   import Zap from '@lucide/svelte/icons/zap';
   import Languages from '@lucide/svelte/icons/languages';
   import CloudUpload from '@lucide/svelte/icons/cloud-upload';
+  import CloudDownload from '@lucide/svelte/icons/cloud-download';
+  import Download from '@lucide/svelte/icons/download';
+  import ExternalLink from '@lucide/svelte/icons/external-link';
   import CircleCheck from '@lucide/svelte/icons/circle-check';
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import { device, refresh } from '../lib/device.svelte';
+  import { checkGithubRelease, maybeAutoCheckRelease, otaCheck } from '../lib/ota.svelte';
   import { formatSize } from '../lib/files.svelte';
   import { toast } from '../lib/ui.svelte';
   import { i18n, setLang, t } from '../lib/i18n.svelte';
@@ -64,7 +68,7 @@
   let resetting = $state(false);
 
   // Web OTA firmware update state
-  type OtaPhase = 'idle' | 'uploading' | 'verifying' | 'rebooting' | 'done' | 'error';
+  type OtaPhase = 'idle' | 'connecting' | 'downloading' | 'uploading' | 'verifying' | 'rebooting' | 'done' | 'error';
   let otaFile = $state<File | null>(null);
   let otaInput: HTMLInputElement;
   let otaPhase = $state<OtaPhase>('idle');
@@ -73,12 +77,30 @@
   let otaTotal = $state(0);
   let otaMsg = $state('');
   let otaPollTimer: ReturnType<typeof setInterval> | undefined;
+  let otaGhPollTimer: ReturnType<typeof setInterval> | undefined;
   let otaBootTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const otaBusy = $derived(otaPhase === 'uploading' || otaPhase === 'verifying' || otaPhase === 'rebooting');
+  const otaBusy = $derived(
+    otaPhase === 'connecting' ||
+      otaPhase === 'downloading' ||
+      otaPhase === 'uploading' ||
+      otaPhase === 'verifying' ||
+      otaPhase === 'rebooting',
+  );
   const otaMergedWarn = $derived(
     Boolean(otaFile && /(merged|bootloader|partition)/i.test(otaFile.name)),
   );
+  const ghChanges = $derived.by(() => {
+    const body = otaCheck.release?.notes || '';
+    const idx = body.indexOf('### ');
+    const sub = idx >= 0 ? body.slice(body.lastIndexOf('### ')) : body;
+    return sub
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('- '))
+      .map((l) => l.slice(2).replace(/`/g, ''))
+      .slice(0, 6);
+  });
 
   const ex = $derived(device.extra);
 
@@ -343,6 +365,114 @@
     xhr.send(form);
   }
 
+  function formatRelDate(iso: string): string {
+    if (!iso) return '';
+    try {
+      return new Date(iso).toLocaleString(i18n.lang === 'vi' ? 'vi-VN' : 'en-US', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return iso;
+    }
+  }
+
+  async function manualCheckGithub() {
+    const rel = await checkGithubRelease({ silent: false });
+    if (!rel) {
+      toast(t('ota_gh_check_err'), 'error');
+    } else if (otaCheck.hasUpdate) {
+      toast(t('ota_gh_avail', { tag: rel.tag }), 'ok');
+    } else {
+      toast(t('ota_gh_uptodate', { tag: rel.tag }), 'ok');
+    }
+  }
+
+  function startGhStatusPolling() {
+    clearInterval(otaGhPollTimer);
+    let lostCount = 0;
+    otaGhPollTimer = setInterval(async () => {
+      try {
+        const r = await fetch('/api/ota/status', { cache: 'no-store' });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        lostCount = 0;
+        const st = await r.json();
+        otaLoaded = Number(st.written || 0);
+        otaTotal = Number(st.total || 0);
+        otaPct = Number(st.percent || 0);
+
+        if (st.state === 'connecting') {
+          otaPhase = 'connecting';
+        } else if (st.state === 'downloading') {
+          otaPhase = 'downloading';
+        } else if (st.state === 'verifying') {
+          otaPhase = 'verifying';
+          otaPct = 100;
+        } else if (st.state === 'rebooting') {
+          clearInterval(otaGhPollTimer);
+          otaGhPollTimer = undefined;
+          otaPhase = 'rebooting';
+          otaPct = 100;
+          toast(t('ota_rebooting'), 'ok', [], 10000);
+          waitForOtaReconnect();
+        } else if (st.state === 'error') {
+          clearInterval(otaGhPollTimer);
+          otaGhPollTimer = undefined;
+          otaPhase = 'error';
+          otaMsg = st.message || 'GitHub OTA failed';
+          toast(`${t('ota_failed')}: ${otaMsg}`, 'error', [], 7000);
+          setTimeout(loadLogs, 300);
+        }
+      } catch {
+        lostCount++;
+        // If ESP32 already rebooted right after finishing download/verify, wait cleanly for reconnect
+        if (otaPct >= 95 || otaPhase === 'verifying' || lostCount >= 4) {
+          clearInterval(otaGhPollTimer);
+          otaGhPollTimer = undefined;
+          otaPhase = 'rebooting';
+          otaPct = 100;
+          toast(t('ota_rebooting'), 'ok', [], 10000);
+          waitForOtaReconnect();
+        }
+      }
+    }, 450);
+  }
+
+  async function startGithubOta() {
+    const rel = otaCheck.release;
+    if (!rel?.binUrl || otaBusy) return;
+    if (device.printer?.active) {
+      toast(t('ota_err_busy'), 'error');
+      return;
+    }
+    if (!confirm(t('ota_gh_confirm', { tag: rel.tag, size: formatSize(rel.binSize) }))) {
+      return;
+    }
+
+    otaPhase = 'connecting';
+    otaPct = 0;
+    otaLoaded = 0;
+    otaTotal = rel.binSize;
+    otaMsg = '';
+
+    try {
+      const r = await fetch('/api/ota/github', {
+        method: 'POST',
+        body: new URLSearchParams({ url: rel.binUrl }),
+      });
+      const js = await r.json();
+      if (!r.ok || !js.ok) throw new Error(js.message || `HTTP ${r.status}`);
+      startGhStatusPolling();
+    } catch (e) {
+      otaPhase = 'error';
+      otaMsg = (e as Error).message;
+      toast(`${t('ota_failed')}: ${otaMsg}`, 'error', [], 7000);
+    }
+  }
+
   async function loadLogs() {
     try {
       const r = await fetch('/api/logs', { cache: 'no-store' });
@@ -362,6 +492,19 @@
 
   onMount(() => {
     loadLogs();
+    maybeAutoCheckRelease();
+    fetch('/api/ota/status', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((st) => {
+        if (st && (st.state === 'connecting' || st.state === 'downloading' || st.state === 'verifying')) {
+          otaPhase = st.state;
+          otaLoaded = Number(st.written || 0);
+          otaTotal = Number(st.total || 0);
+          otaPct = Number(st.percent || 0);
+          startGhStatusPolling();
+        }
+      })
+      .catch(() => {});
     const id = setInterval(() => {
       if (autoLog && !otaBusy) loadLogs();
     }, 2500);
@@ -370,6 +513,7 @@
       clearTimeout(rgbTimer);
       clearTimeout(otaBootTimer);
       clearInterval(otaPollTimer);
+      clearInterval(otaGhPollTimer);
     };
   });
 </script>
@@ -687,6 +831,62 @@
       </div>
     {/if}
 
+    <div class="gh-box" class:gh-new={otaCheck.hasUpdate}>
+      <div class="row wrap" style="gap:8px;margin-bottom:8px">
+        <span class="grow" style="display:inline-flex;align-items:center;gap:7px;font-weight:600">
+          <CloudDownload size={17} /> {t('ota_gh_title')}
+        </span>
+        <button type="button" class="btn small" onclick={manualCheckGithub} disabled={otaCheck.checking || otaBusy}>
+          {#if otaCheck.checking}<LoaderCircle size={15} class="spin" />{:else}<RefreshCw size={15} />{/if}
+          {otaCheck.checking ? t('ota_gh_checking') : t('ota_gh_check')}
+        </button>
+      </div>
+
+      {#if ex?.net.ap_mode}
+        <p class="muted small">{t('ota_gh_ap_note')}</p>
+      {:else if otaCheck.release}
+        {@const rel = otaCheck.release}
+        <div class="row wrap" style="gap:8px;margin-bottom:8px">
+          <span class="pill {otaCheck.hasUpdate ? 'ok' : ''}">
+            {otaCheck.hasUpdate ? t('ota_gh_avail', { tag: rel.tag }) : t('ota_gh_uptodate', { tag: rel.tag })}
+          </span>
+          <span class="muted small">
+            {rel.binName} · {formatSize(rel.binSize)}{rel.updatedAt ? ` · ${formatRelDate(rel.updatedAt)}` : ''}
+          </span>
+          <a class="small gh-link" href={rel.htmlUrl} target="_blank" rel="noreferrer">
+            {t('ota_gh_view_notes')} <ExternalLink size={13} />
+          </a>
+        </div>
+
+        {#if ghChanges.length}
+          <ul class="gh-changes small muted">
+            {#each ghChanges as line}
+              <li>{line}</li>
+            {/each}
+          </ul>
+        {/if}
+
+        <div class="row wrap" style="gap:8px;margin-top:10px">
+          <button
+            type="button"
+            class="btn {otaCheck.hasUpdate ? 'primary' : ''}"
+            onclick={startGithubOta}
+            disabled={otaBusy || Boolean(device.printer?.active)}
+          >
+            {#if otaBusy}<LoaderCircle size={16} class="spin" />{:else}<CloudDownload size={16} />{/if}
+            {otaCheck.hasUpdate ? t('ota_gh_update_btn') : t('ota_gh_reinstall_btn')}
+          </button>
+          <a class="btn ghost" href={rel.binUrl} target="_blank" rel="noreferrer">
+            <Download size={15} /> {t('ota_gh_download_btn')}
+          </a>
+        </div>
+      {:else if otaCheck.error}
+        <p class="small err">{t('ota_gh_check_err')} ({otaCheck.error})</p>
+      {/if}
+    </div>
+
+    <div class="ota-div small muted">{t('ota_manual_divider')}</div>
+
     <div class="ota-row">
       <input
         bind:this={otaInput}
@@ -736,7 +936,11 @@
           {:else}
             <LoaderCircle size={16} class="spin" />
             <span class="grow">
-              {#if otaPhase === 'uploading'}
+              {#if otaPhase === 'connecting'}
+                {t('ota_gh_connecting')}
+              {:else if otaPhase === 'downloading'}
+                {t('ota_gh_downloading', { pct: otaPct })} ({formatSize(otaLoaded)} / {formatSize(otaTotal)})
+              {:else if otaPhase === 'uploading'}
                 {t('ota_uploading', { pct: otaPct })} ({formatSize(otaLoaded)} / {formatSize(otaTotal)})
               {:else if otaPhase === 'verifying'}
                 {t('ota_verifying')}
@@ -746,9 +950,9 @@
             </span>
           {/if}
         </div>
-        {#if otaPhase === 'uploading' || otaPhase === 'verifying' || otaPhase === 'rebooting' || otaPhase === 'done'}
+        {#if otaPhase === 'connecting' || otaPhase === 'downloading' || otaPhase === 'uploading' || otaPhase === 'verifying' || otaPhase === 'rebooting' || otaPhase === 'done'}
           <div class="bar" style="margin-top:8px">
-            <div style:width="{otaPct}%"></div>
+            <div style:width="{otaPhase === 'connecting' ? 8 : otaPct}%"></div>
           </div>
         {/if}
       </div>
@@ -954,6 +1158,36 @@
     flex-wrap: wrap;
     gap: 8px 18px;
     margin-bottom: 12px;
+  }
+  .gh-box {
+    padding: 13px 14px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    margin-bottom: 12px;
+  }
+  .gh-box.gh-new {
+    border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+    background: color-mix(in srgb, var(--ok) 6%, var(--surface-2));
+  }
+  .gh-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    text-decoration: none;
+  }
+  .gh-link:hover {
+    text-decoration: underline;
+  }
+  .gh-changes {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 3px;
+  }
+  .ota-div {
+    margin: 12px 0 8px;
+    font-weight: 500;
   }
   .ota-row {
     display: flex;

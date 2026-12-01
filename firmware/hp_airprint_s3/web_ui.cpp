@@ -5,6 +5,7 @@
 #include "ipp_proxy.h"
 #include "airprint_mdns.h"
 #include "rgb_led.h"
+#include "ota_github.h"
 #include "log_ring.h"
 
 #include <WiFi.h>
@@ -254,7 +255,8 @@ static void handle_state() {
   j += "\"fw_version\":\"" + String(FW_VERSION) + "\",";
   j += "\"build_date\":\"" + String(__DATE__ " " __TIME__) + "\",";
   j += "\"ota_max\":" + String((unsigned long)ESP.getFreeSketchSpace()) + ",";
-  j += "\"ota_part\":\"" + json_escape(run_part ? run_part->label : "app0") + "\"";
+  j += "\"ota_part\":\"" + json_escape(run_part ? run_part->label : "app0") + "\",";
+  j += "\"ota_repo\":\"" + String(OTA_GITHUB_REPO) + "\"";
   j += "}";
   j += "}";
 
@@ -366,6 +368,12 @@ static void handle_ota_upload() {
     s_ota_err = "";
     s_ota_last_led = 0;
     s_ota_led_phase = false;
+
+    if (ota_github_is_running()) {
+      s_ota_err = "GitHub OTA is already in progress";
+      s_ota_active = false;
+      return;
+    }
 
     ProxyStats p;
     ipp_proxy_get_stats(&p);
@@ -484,6 +492,31 @@ static void handle_ota_done() {
     String resp = "{\"ok\":false,\"message\":\"" + json_escape(err.c_str()) + "\"}";
     s_srv.send(400, "application/json", resp);
   }
+}
+
+static void handle_ota_github() {
+  String url = s_srv.arg("url");
+  String err;
+  if (!ota_github_start(url.c_str(), err)) {
+    String resp = "{\"ok\":false,\"message\":\"" + json_escape(err.c_str()) + "\"}";
+    s_srv.send(400, "application/json", resp);
+    return;
+  }
+  s_srv.send(200, "application/json", "{\"ok\":true,\"started\":true,\"message\":\"GitHub OTA started\"}");
+}
+
+static void handle_ota_status() {
+  OtaGithubStatus st;
+  ota_github_get_status(&st);
+  String resp = "{";
+  resp += "\"state\":\"" + json_escape(st.state) + "\",";
+  resp += "\"written\":" + String((unsigned long)st.written) + ",";
+  resp += "\"total\":" + String((unsigned long)st.total) + ",";
+  resp += "\"percent\":" + String((unsigned)st.percent) + ",";
+  resp += "\"message\":\"" + json_escape(st.message) + "\"";
+  resp += "}";
+  s_srv.sendHeader("Cache-Control", "no-store");
+  s_srv.send(200, "application/json", resp);
 }
 
 static bool parse_hex24(const String &raw, uint32_t &out) {
@@ -669,6 +702,8 @@ void web_ui_init(AppConfig *cfg, bool ap_mode) {
   s_srv.on("/api/testprint", HTTP_POST, handle_testprint);
   s_srv.on("/api/usbreset", HTTP_POST, handle_usbreset);
   s_srv.on("/api/ota", HTTP_POST, handle_ota_done, handle_ota_upload);
+  s_srv.on("/api/ota/github", HTTP_POST, handle_ota_github);
+  s_srv.on("/api/ota/status", HTTP_GET, handle_ota_status);
   s_srv.on("/api/reboot", HTTP_POST, handle_reboot);
   s_srv.on("/api/logs", HTTP_GET, handle_logs);
   s_srv.on("/api/logs/clear", HTTP_POST, handle_logs_clear);

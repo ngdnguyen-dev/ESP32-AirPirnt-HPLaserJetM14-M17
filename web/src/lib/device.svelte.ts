@@ -99,6 +99,7 @@ export interface ExtraState {
     build_date?: string;
     ota_max?: number;
     ota_part?: string;
+    ota_repo?: string;
   };
 }
 
