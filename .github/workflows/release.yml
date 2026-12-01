@@ -1,0 +1,180 @@
+name: Build & Release Firmware (OTA)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FQBN: esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs
+  ESP32_CORE_VERSION: 3.1.3
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+
+      - name: Extract firmware version
+        id: ver
+        run: |
+          FW_VER=$(grep -E '^#define[[:space:]]+FW_VERSION[[:space:]]+"[^"]+"' firmware/hp_airprint_s3/config_store.h | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$FW_VER" ]; then
+            echo "Could not find FW_VERSION in firmware/hp_airprint_s3/config_store.h" >&2
+            exit 1
+          fi
+          echo "version=$FW_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$FW_VER" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Detected firmware version: v$FW_VER"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Type-check, build, and pack Svelte 5 Web UI
+        run: |
+          cd web
+          npm ci
+          npm run check
+          npm run build
+          cd ..
+          python3 scripts/pack_web.py
+
+      - name: Cache Arduino ESP32 core (${{ env.ESP32_CORE_VERSION }})
+        id: cache-esp32
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino
+          key: arduino-esp32-${{ runner.os }}-${{ env.ESP32_CORE_VERSION }}
+
+      - name: Install arduino-cli & ESP32 core
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+          arduino-cli version
+          if ! arduino-cli core list | grep -q "esp32:esp32.*${ESP32_CORE_VERSION}"; then
+            arduino-cli config init --overwrite
+            arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+            arduino-cli core update-index
+            arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
+          fi
+
+      - name: Compile ESP32-S3 firmware & export OTA binaries
+        run: |
+          mkdir -p build
+          arduino-cli compile \
+            --fqbn "${FQBN}" \
+            --output-dir build \
+            firmware/hp_airprint_s3
+          ls -lh build/
+
+      - name: Verify ESP32-S3 OTA binary header & partition budget
+        id: verify
+        run: |
+          python3 - <<'PY'
+          import os, struct, sys
+
+          ota_bin = "build/hp_airprint_s3.ino.bin"
+          merged_bin = "build/hp_airprint_s3.ino.merged.bin"
+          max_ota = 1966080
+
+          assert os.path.isfile(ota_bin), f"Missing {ota_bin}"
+          assert os.path.isfile(merged_bin), f"Missing {merged_bin}"
+
+          data = open(ota_bin, "rb").read()
+          size = len(data)
+          assert size <= max_ota, f"OTA binary {size} B exceeds min_spiffs OTA limit ({max_ota} B)"
+
+          magic = data[0]
+          chip_id = struct.unpack_from("<H", data, 12)[0]
+          app_magic = struct.unpack_from("<I", data, 32)[0]
+          assert magic == 0xE9, f"Bad ESP image magic: 0x{magic:02X}"
+          assert chip_id == 0x0009, f"Unexpected chip_id: 0x{chip_id:04X} (expected ESP32-S3 0x0009)"
+          assert app_magic == 0xABCD5432, f"Missing esp_app_desc_t magic: 0x{app_magic:08X}"
+
+          pct = size * 100.0 / max_ota
+          print(f"Verified OTA binary: {size} B ({pct:.1f}% of {max_ota} B), magic=0xE9, chip=ESP32-S3, app_desc=OK")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"ota_size={size}\n")
+              out.write(f"ota_kb={size / 1024:.1f}\n")
+              out.write(f"ota_pct={pct:.1f}\n")
+          PY
+          (cd build && sha256sum hp_airprint_s3.ino.bin hp_airprint_s3.ino.merged.bin > SHA256SUMS.txt)
+          cat build/SHA256SUMS.txt
+
+      - name: Generate Release notes
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          SHA="${{ steps.ver.outputs.short_sha }}"
+          OTA_KB="${{ steps.verify.outputs.ota_kb }}"
+          OTA_PCT="${{ steps.verify.outputs.ota_pct }}"
+          BUILD_UTC=$(date -u +"%Y-%m-%d %H:%M UTC")
+          CHANGELOG=$(git log -n 8 --pretty=format:"- %s (\`%h\`)")
+
+          cat <<EOF > build/RELEASE_NOTES.md
+          ## HP LaserJet M14–M17 AirPrint Bridge (${TAG})
+
+          - **Build:** \`${SHA}\` · ${BUILD_UTC}
+          - **Firmware OTA size:** \`${OTA_KB} KB\` (\`${OTA_PCT}%\` of 1.9 MB \`min_spiffs\` OTA slot)
+          - **Target:** ESP32-S3 (\`esp32:esp32@${ESP32_CORE_VERSION}\`)
+
+          ### Tệp tải về / Downloads
+          | File | Mục đích / Usage |
+          | :--- | :--- |
+          | **\`hp_airprint_s3.ino.bin\`** | **Cập nhật qua mạng (Web OTA)** — vào Web UI → **Cài đặt (Settings) → Cập nhật Firmware (Web OTA)**, chọn tệp này để nâng cấp không dây (giữ nguyên Wi-Fi, tên máy in, đèn RGB, mốc mực). |
+          | **\`hp_airprint_s3.ino.merged.bin\`** | **Nạp mới lần đầu qua cáp USB** (full 4 MB image nạp tại địa chỉ \`0x0\` bằng \`esptool\` hoặc Espressif Flash Download Tool). |
+          | **\`SHA256SUMS.txt\`** | Mã kiểm tra toàn vẹn SHA-256 cho cả 2 tệp \`.bin\`. |
+
+          ### Thay đổi gần nhất / Recent Changes
+          ${CHANGELOG}
+          EOF
+
+      - name: Publish / Update GitHub Release (${{ steps.ver.outputs.tag }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$TAG"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              build/hp_airprint_s3.ino.bin \
+              build/hp_airprint_s3.ino.merged.bin \
+              build/SHA256SUMS.txt \
+              --clobber
+            gh release edit "$TAG" \
+              --title "HP LaserJet M14-M17 AirPrint Bridge $TAG" \
+              --notes-file build/RELEASE_NOTES.md \
+              --latest
+          else
+            gh release create "$TAG" \
+              build/hp_airprint_s3.ino.bin \
+              build/hp_airprint_s3.ino.merged.bin \
+              build/SHA256SUMS.txt \
+              --title "HP LaserJet M14-M17 AirPrint Bridge $TAG" \
+              --notes-file build/RELEASE_NOTES.md \
+              --latest
+          fi
