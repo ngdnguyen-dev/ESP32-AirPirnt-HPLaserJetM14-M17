@@ -260,9 +260,19 @@ const DICT = {
   st_saved_rebooting: { vi: 'Đã lưu! ESP32-S3 sẽ khởi động lại sau 2 giây và kết nối Wi-Fi mới.', en: 'Saved! ESP32-S3 is rebooting to connect to the new Wi-Fi…' },
   st_save_err: { vi: 'Lỗi lưu cấu hình', en: 'Save error' },
 
-  // Settings: Language
+  // Settings: Language, Theme & PWA
   st_lang_title: { vi: 'Ngôn ngữ giao diện', en: 'Interface Language' },
   st_lang_hint: { vi: 'Chuyển đổi ngay lập tức giữa Tiếng Việt (đầy đủ dấu) và English.', en: 'Switch instantly between Vietnamese and English.' },
+  st_theme_title: { vi: 'Giao diện Sáng / Tối', en: 'Appearance (Theme)' },
+  st_theme_hint: { vi: 'Chọn Sáng, Tối hoặc Tự động theo cài đặt của điện thoại / máy tính.', en: 'Choose Light, Dark, or follow your device system theme automatically.' },
+  theme_auto: { vi: 'Tự động', en: 'Auto' },
+  theme_light: { vi: 'Sáng', en: 'Light' },
+  theme_dark: { vi: 'Tối', en: 'Dark' },
+  theme_switch_tip: { vi: 'Đổi giao diện ({mode})', en: 'Switch theme ({mode})' },
+  pwa_title: { vi: 'Cài thành ứng dụng trên điện thoại (PWA)', en: 'Install as Mobile App (PWA)' },
+  pwa_hint: { vi: 'iPhone (Safari): bấm Chia sẻ → Thêm vào MH chính. Android (Chrome): bấm Menu ⋮ → Thêm vào màn hình chính để mở toàn màn hình như ứng dụng in riêng.', en: 'iPhone (Safari): tap Share → Add to Home Screen. Android (Chrome): tap Menu ⋮ → Add to Home screen to launch fullscreen like a native printer app.' },
+  pwa_installed: { vi: 'Đang chạy ở chế độ ứng dụng toàn màn hình (PWA).', en: 'Running in fullscreen app mode (PWA).' },
+  pwa_install_btn: { vi: 'Cài đặt ứng dụng', en: 'Install App' },
 
   // Settings: Diagnostics
   st_diag_title: { vi: 'Chẩn đoán USB & AirPrint', en: 'USB & AirPrint Diagnostics' },

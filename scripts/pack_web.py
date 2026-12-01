@@ -41,7 +41,8 @@ def main():
                 continue
             full = os.path.join(root, name)
             url = "/" + os.path.relpath(full, WEB_DIST).replace(os.sep, "/")
-            files.append((url, MIME[ext], full))
+            ctype = "application/manifest+json; charset=utf-8" if url == "/manifest.json" else MIME[ext]
+            files.append((url, ctype, full))
     files.sort()
 
     with open(OUT_H, "w", encoding="utf-8", newline="\n") as fh:

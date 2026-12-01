@@ -1,0 +1,25 @@
+{
+  "name": "HP LaserJet AirPrint",
+  "short_name": "HP AirPrint",
+  "description": "Wireless AirPrint & PDF/Photo Printer Bridge (ESP32-S3)",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f3f4f7",
+  "theme_color": "#3f56e0",
+  "icons": [
+    {
+      "src": "/icon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

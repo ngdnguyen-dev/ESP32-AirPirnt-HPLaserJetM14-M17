@@ -4,13 +4,21 @@
   import Layers from '@lucide/svelte/icons/layers';
   import Settings from '@lucide/svelte/icons/settings';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Sun from '@lucide/svelte/icons/sun';
+  import Moon from '@lucide/svelte/icons/moon';
+  import Monitor from '@lucide/svelte/icons/monitor';
   import { device } from '../lib/device.svelte';
   import { files } from '../lib/files.svelte';
   import { work } from '../lib/process.svelte';
   import { maybeAutoCheckRelease, otaCheck } from '../lib/ota.svelte';
+  import { cycleTheme, theme } from '../lib/theme.svelte';
   import { pluralFiles, pluralPages, t } from '../lib/i18n.svelte';
 
   let { current, home }: { current: string; home: boolean } = $props();
+
+  const themeLabel = $derived(
+    theme.mode === 'light' ? t('theme_light') : theme.mode === 'dark' ? t('theme_dark') : t('theme_auto'),
+  );
 
   $effect(() => {
     if (device.extra?.sys.fw_version && !device.extra.net.ap_mode) {
@@ -108,11 +116,27 @@
     {/each}
   </ul>
 
-  <div class="foot">
+  <div class="foot row">
     <span class="pill {tone}">
       <span class="dot"></span>
       {device.online ? (tone === 'busy' ? t('st_printing') : tone === 'warn' ? t('st_no_printer') : t('st_online')) : t('st_reconnecting')}
     </span>
+    <span class="grow"></span>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={cycleTheme}
+      title={t('theme_switch_tip', { mode: themeLabel })}
+      aria-label={t('theme_switch_tip', { mode: themeLabel })}
+    >
+      {#if theme.mode === 'light'}
+        <Sun size={17} />
+      {:else if theme.mode === 'dark'}
+        <Moon size={17} />
+      {:else}
+        <Monitor size={17} />
+      {/if}
+    </button>
   </div>
 </nav>
 

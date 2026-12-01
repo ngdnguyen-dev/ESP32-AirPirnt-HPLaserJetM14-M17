@@ -679,7 +679,7 @@ static void handle_not_found() {
     return;
   }
   if (uri == "/favicon.ico") {
-    s_srv.send(204, "", "");
+    if (!serve_static_asset("/icon.png")) s_srv.send(204, "", "");
     return;
   }
   if (s_ap_mode && !uri.startsWith("/api/")) {

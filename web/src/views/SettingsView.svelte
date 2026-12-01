@@ -12,6 +12,10 @@
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import Zap from '@lucide/svelte/icons/zap';
   import Languages from '@lucide/svelte/icons/languages';
+  import Sun from '@lucide/svelte/icons/sun';
+  import Moon from '@lucide/svelte/icons/moon';
+  import Monitor from '@lucide/svelte/icons/monitor';
+  import Smartphone from '@lucide/svelte/icons/smartphone';
   import CloudUpload from '@lucide/svelte/icons/cloud-upload';
   import CloudDownload from '@lucide/svelte/icons/cloud-download';
   import Download from '@lucide/svelte/icons/download';
@@ -20,6 +24,7 @@
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import { device, refresh } from '../lib/device.svelte';
   import { checkGithubRelease, maybeAutoCheckRelease, otaCheck } from '../lib/ota.svelte';
+  import { setTheme, theme } from '../lib/theme.svelte';
   import { formatSize } from '../lib/files.svelte';
   import { toast } from '../lib/ui.svelte';
   import { i18n, setLang, t } from '../lib/i18n.svelte';
@@ -66,6 +71,25 @@
   let logsEl: HTMLPreElement;
   let autoLog = $state(true);
   let resetting = $state(false);
+
+  // PWA install prompt support (Android Chrome / Desktop Chromium)
+  interface BeforeInstallPromptEvent extends Event {
+    prompt: () => Promise<void>;
+    userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+  }
+  let deferredInstall = $state<BeforeInstallPromptEvent | null>(null);
+  const isStandalone = $derived(
+    typeof window !== 'undefined' &&
+      (window.matchMedia('(display-mode: standalone)').matches ||
+        (navigator as Navigator & { standalone?: boolean }).standalone === true),
+  );
+
+  async function installPwa() {
+    if (!deferredInstall) return;
+    await deferredInstall.prompt();
+    const res = await deferredInstall.userChoice;
+    if (res.outcome === 'accepted') deferredInstall = null;
+  }
 
   // Web OTA firmware update state
   type OtaPhase = 'idle' | 'connecting' | 'downloading' | 'uploading' | 'verifying' | 'rebooting' | 'done' | 'error';
@@ -482,6 +506,11 @@
   }
 
   onMount(() => {
+    const onInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      deferredInstall = e as BeforeInstallPromptEvent;
+    };
+    window.addEventListener('beforeinstallprompt', onInstallPrompt);
     loadLogs();
     maybeAutoCheckRelease();
     fetch('/api/ota/status', { cache: 'no-store' })
@@ -500,6 +529,7 @@
       if (autoLog && !otaBusy) loadLogs();
     }, 2500);
     return () => {
+      window.removeEventListener('beforeinstallprompt', onInstallPrompt);
       clearInterval(id);
       clearTimeout(rgbTimer);
       clearTimeout(otaBootTimer);
@@ -510,22 +540,55 @@
 </script>
 
 <div class="grid">
-  <section class="card card-pad full lang-card">
-    <div class="row wrap" style="gap:12px">
+  <section class="card card-pad full pref-card">
+    <div class="pref-grid">
+      <div class="row wrap" style="gap:12px">
+        <div class="grow">
+          <h2 class="pref-h"><Languages size={18} /> {t('st_lang_title')}</h2>
+          <span class="muted small">{t('st_lang_hint')}</span>
+        </div>
+        <div class="pills">
+          <button type="button" class="pill" class:on={i18n.lang === 'vi'} onclick={() => setLang('vi')}>
+            Tiếng Việt
+          </button>
+          <button type="button" class="pill" class:on={i18n.lang === 'en'} onclick={() => setLang('en')}>
+            English
+          </button>
+        </div>
+      </div>
+
+      <div class="row wrap" style="gap:12px">
+        <div class="grow">
+          <h2 class="pref-h">
+            {#if theme.mode === 'light'}<Sun size={18} />{:else if theme.mode === 'dark'}<Moon size={18} />{:else}<Monitor size={18} />{/if}
+            {t('st_theme_title')}
+          </h2>
+          <span class="muted small">{t('st_theme_hint')}</span>
+        </div>
+        <div class="pills">
+          <button type="button" class="pill" class:on={theme.mode === 'auto'} onclick={() => setTheme('auto')}>
+            <Monitor size={14} /> {t('theme_auto')}
+          </button>
+          <button type="button" class="pill" class:on={theme.mode === 'light'} onclick={() => setTheme('light')}>
+            <Sun size={14} /> {t('theme_light')}
+          </button>
+          <button type="button" class="pill" class:on={theme.mode === 'dark'} onclick={() => setTheme('dark')}>
+            <Moon size={14} /> {t('theme_dark')}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="pwa-row row wrap">
       <div class="grow">
-        <h2 style="display:flex;align-items:center;gap:8px;margin:0 0 3px">
-          <Languages size={18} /> {t('st_lang_title')}
-        </h2>
-        <span class="muted small">{t('st_lang_hint')}</span>
+        <div class="pref-sub"><Smartphone size={15} /> {t('pwa_title')}</div>
+        <span class="muted small">{isStandalone ? t('pwa_installed') : t('pwa_hint')}</span>
       </div>
-      <div class="pills">
-        <button type="button" class="pill" class:on={i18n.lang === 'vi'} onclick={() => setLang('vi')}>
-          Tiếng Việt
+      {#if deferredInstall && !isStandalone}
+        <button type="button" class="btn primary small" onclick={installPwa}>
+          <Smartphone size={15} /> {t('pwa_install_btn')}
         </button>
-        <button type="button" class="pill" class:on={i18n.lang === 'en'} onclick={() => setLang('en')}>
-          English
-        </button>
-      </div>
+      {/if}
     </div>
   </section>
 
@@ -974,6 +1037,32 @@
   .full {
     grid-column: 1 / -1;
   }
+  .pref-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px 24px;
+    align-items: center;
+  }
+  .pref-h {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 3px;
+  }
+  .pref-sub {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 0.9rem;
+    margin-bottom: 2px;
+  }
+  .pwa-row {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    gap: 10px;
+  }
   .head {
     margin-bottom: 12px;
   }
@@ -1032,6 +1121,9 @@
     gap: 6px;
   }
   .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 6px 12px;
     border-radius: 999px;
     border: 1px solid var(--border);
@@ -1222,6 +1314,7 @@
   }
   @media (max-width: 900px) {
     .grid,
+    .pref-grid,
     .rgb-layout {
       grid-template-columns: 1fr;
     }
