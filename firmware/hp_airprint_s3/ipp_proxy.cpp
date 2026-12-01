@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
+#include <sys/select.h>
 #include <arpa/inet.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -20,10 +21,17 @@
 
 static const char *TAG = "AIRPRINT";
 
-// iOS PrintKit keeps multiple simultaneous keep-alive connections open
-static constexpr int MAX_WORKERS = 8;
+// Event-driven select() multiplexer keeps up to 8 concurrent iOS/macOS/Android
+// keep-alive connections inside ONE task (leaving >=6 lwIP sockets free for
+// Web UI, mDNS, and GitHub OTA within CONFIG_LWIP_MAX_SOCKETS=16) and hands off
+// streaming Print-Job/Send-Document sockets to a dedicated print worker task.
+static constexpr int MAX_CLIENTS = 8;
+static constexpr int MAX_PRINT_WORKERS = 2;
 static constexpr size_t IPP_RESP_BUF_SIZE = 12288;
-static constexpr size_t WORKER_STACK_SIZE = 8192;
+static constexpr size_t PRINT_RESP_BUF_SIZE = 1024;
+static constexpr size_t SRV_STACK_SIZE = 8192;
+static constexpr size_t PRINT_STACK_SIZE = 8192;
+static constexpr uint32_t CLIENT_IDLE_TIMEOUT_MS = 8000;
 
 // Internal richer job record
 struct IppJobRecord {
@@ -43,8 +51,7 @@ struct IppJobRecord {
 static uint16_t s_port = 631;
 static char s_printer_name[64] = "HP LaserJet M15a";
 static SemaphoreHandle_t s_stats_mtx = nullptr;
-static SemaphoreHandle_t s_worker_sem = nullptr;
-static SemaphoreHandle_t s_resp_mtx = nullptr;
+static SemaphoreHandle_t s_print_sem = nullptr;
 static uint8_t *s_shared_resp = nullptr;
 static ProxyStats s_stats = {};
 static IppJobRecord s_jobs[PROXY_MAX_JOBS];
@@ -840,6 +847,8 @@ static void build_get_printer_attributes(IppResp &r, IppRequest &req, const Stri
   if (W("color-supported")) r.boolean("color-supported", false);
   if (W("print-color-mode-default")) r.str(0x44, "print-color-mode-default", "monochrome");
   if (W("print-color-mode-supported")) r.str(0x44, "print-color-mode-supported", "monochrome");
+  if (W("output-mode-default")) r.str(0x44, "output-mode-default", "monochrome");
+  if (W("output-mode-supported")) r.str(0x44, "output-mode-supported", "monochrome");
 
   if (W("sides-default")) r.str(0x44, "sides-default", "one-sided");
   if (W("sides-supported")) r.str(0x44, "sides-supported", "one-sided");
@@ -996,15 +1005,16 @@ static void on_print_progress(void *ctx, uint32_t pages_done, uint32_t usb_bytes
 }
 
 static bool send_http_ipp_response(int fd, const IppResp &resp, bool keep_alive) {
-  char hdr[320];
+  char hdr[360];
   int hlen = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\n"
                       "Content-Type: application/ipp\r\n"
                       "Content-Length: %u\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
-                      "Connection: %s\r\n\r\n",
+                      "Connection: %s\r\n%s\r\n",
                       (unsigned)resp.len,
-                      keep_alive ? "keep-alive" : "close");
+                      keep_alive ? "keep-alive" : "close",
+                      keep_alive ? "Keep-Alive: timeout=8, max=32\r\n" : "");
   if (!sock_write_all(fd, (const uint8_t *)hdr, (size_t)hlen)) return false;
   return sock_write_all(fd, resp.buf, resp.len);
 }
@@ -1014,14 +1024,8 @@ struct ScopedFree {
   ~ScopedFree() { free(p); }
 };
 
-struct ScopedMutex {
-  SemaphoreHandle_t m;
-  bool locked;
-  ScopedMutex(SemaphoreHandle_t mtx, TickType_t wait_ticks) : m(mtx), locked(false) {
-    if (m && xSemaphoreTake(m, wait_ticks) == pdTRUE) locked = true;
-  }
-  ~ScopedMutex() { if (locked) xSemaphoreGive(m); }
-};
+static IppRequest *s_shared_req = nullptr;
+static SockReader *s_shared_sr = nullptr;
 
 static void format_gpa_summary(const IppRequest &req, char *out, size_t cap) {
   if (req.want_all_attrs || req.req_attr_count == 0) {
@@ -1059,487 +1063,152 @@ static void format_gpa_summary(const IppRequest &req, char *out, size_t cap) {
   }
 }
 
-static void handle_client_connection(int fd) {
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+struct PrintJobTaskArgs {
+  int fd;
+  char peer_ip[20];
+  char base_uri[96];
+  uint8_t ver_maj;
+  uint8_t ver_min;
+  uint16_t op_id;
+  uint32_t req_id;
+  uint32_t job_id;
+  char job_name[64];
+  char user_name[32];
+  char doc_format[64];
+  bool last_document;
+  // Exact HTTP body & SockReader state handoff (zero byte loss after IPP tag 0x03!)
+  bool chunked;
+  bool br_done;
+  bool br_err;
+  int64_t remaining;
+  size_t prebuf_len;
+  uint8_t prebuf[512];
+};
 
-  struct timeval tv;
-  tv.tv_sec = 12;
-  tv.tv_usec = 0;
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  struct timeval stv;
-  stv.tv_sec = 8;
-  stv.tv_usec = 0;
+static void print_worker_task(void *arg) {
+  PrintJobTaskArgs *a = (PrintJobTaskArgs *)arg;
+  int fd = a->fd;
+
+  struct timeval ptv = { 60, 0 };
+  struct timeval stv = { 10, 0 };
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ptv, sizeof(ptv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
   SockReader *sr = (SockReader *)malloc(sizeof(SockReader));
-  if (!sr) return;
-  ScopedFree sr_guard{sr};
-  sr->init(fd);
+  uint8_t *resp_buf = (uint8_t *)malloc(PRINT_RESP_BUF_SIZE);
 
-  char peer_ip[32] = "?";
-  {
-    struct sockaddr_in paddr = {};
-    socklen_t plen = sizeof(paddr);
-    if (getpeername(fd, (struct sockaddr *)&paddr, &plen) == 0) {
-      inet_ntop(AF_INET, &paddr.sin_addr, peer_ip, sizeof(peer_ip));
-    }
-  }
-
-  bool keep_alive = true;
-  while (keep_alive) {
-    char req_line[256];
-    int rl = sr->read_line(req_line, sizeof(req_line));
-    if (rl <= 0) break;
-
-    char method[16] = "";
-    char path[128] = "";
-    char proto[16] = "";
-    sscanf(req_line, "%15s %127s %15s", method, path, proto);
-
-    bool is_chunked = false;
-    bool expect_100 = false;
-    int64_t content_length = -1;
-    bool client_close = (strcasecmp(proto, "HTTP/1.0") == 0);
-    char host_hdr[96] = "";
-    char ua_hdr[80] = "";
-
-    char hline[256];
-    while (true) {
-      int hl = sr->read_line(hline, sizeof(hline));
-      if (hl < 0) {
-        keep_alive = false;
-        break;
-      }
-      if (hl == 0) break;
-      char *colon = strchr(hline, ':');
-      if (!colon) continue;
-      *colon = '\0';
-      char *val = colon + 1;
-      while (*val == ' ' || *val == '\t') val++;
-      if (strcasecmp(hline, "Content-Length") == 0) {
-        content_length = strtoll(val, nullptr, 10);
-      } else if (strcasecmp(hline, "Transfer-Encoding") == 0) {
-        if (strcasestr(val, "chunked")) is_chunked = true;
-      } else if (strcasecmp(hline, "Expect") == 0) {
-        if (strcasestr(val, "100-continue")) expect_100 = true;
-      } else if (strcasecmp(hline, "Connection") == 0) {
-        if (strcasestr(val, "close")) client_close = true;
-        else if (strcasestr(val, "keep-alive")) client_close = false;
-      } else if (strcasecmp(hline, "Host") == 0) {
-        strlcpy(host_hdr, val, sizeof(host_hdr));
-      } else if (strcasecmp(hline, "User-Agent") == 0) {
-        strlcpy(ua_hdr, val, sizeof(ua_hdr));
-      }
-    }
-    if (!keep_alive) break;
-    if (client_close) keep_alive = false;
-
-    if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-      s_stats.total_requests++;
-      xSemaphoreGive(s_stats_mtx);
-    }
-
-    // CORS preflight (used by Svelte Web UI on port 80 calling port 631)
-    if (strcasecmp(method, "OPTIONS") == 0) {
-      const char *cors =
-          "HTTP/1.1 204 No Content\r\n"
-          "Access-Control-Allow-Origin: *\r\n"
-          "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n"
-          "Access-Control-Allow-Headers: Content-Type\r\n"
-          "Access-Control-Max-Age: 86400\r\n"
-          "Content-Length: 0\r\n"
-          "Connection: keep-alive\r\n\r\n";
-      if (!sock_write_all(fd, (const uint8_t *)cors, strlen(cors))) break;
-      continue;
-    }
-
-    if (strcasecmp(method, "GET") == 0) {
-      if (strcmp(path, "/icon.png") == 0) {
-        String loc = "http://" + current_ip_str() + "/icon.png";
-        char r302[256];
-        int n = snprintf(r302, sizeof(r302),
-                         "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                         loc.c_str());
-        sock_write_all(fd, (const uint8_t *)r302, (size_t)n);
-        break;
-      }
-      const char *msg = "HP LaserJet M15a AirPrint IPP Server\n";
-      char resp_txt[256];
-      int n = snprintf(resp_txt, sizeof(resp_txt),
-                       "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-                       "Access-Control-Allow-Origin: *\r\n"
-                       "Content-Length: %u\r\nConnection: close\r\n\r\n%s",
-                       (unsigned)strlen(msg), msg);
-      sock_write_all(fd, (const uint8_t *)resp_txt, (size_t)n);
-      break;
-    }
-
-    if (strcasecmp(method, "POST") != 0) {
-      const char *m405 = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-      sock_write_all(fd, (const uint8_t *)m405, strlen(m405));
-      break;
-    }
-
-    if (expect_100) {
-      const char *c100 = "HTTP/1.1 100 Continue\r\n\r\n";
-      if (!sock_write_all(fd, (const uint8_t *)c100, strlen(c100))) break;
+  if (sr && resp_buf) {
+    sr->init(fd);
+    if (a->prebuf_len > 0 && a->prebuf_len <= sizeof(sr->buf)) {
+      memcpy(sr->buf, a->prebuf, a->prebuf_len);
+      sr->len = a->prebuf_len;
+      sr->pos = 0;
     }
 
     HttpBodyReader br;
-    br.init(sr, is_chunked, content_length);
+    br.sr = sr;
+    br.chunked = a->chunked;
+    br.done = a->br_done;
+    br.err = a->br_err;
+    br.remaining = a->remaining;
 
-    // Allocate IppRequest only while processing an active request (0 B when idle!)
-    IppRequest *req = (IppRequest *)malloc(sizeof(IppRequest));
-    if (!req) {
-      log_printf(TAG, "OOM allocating IppRequest (heap=%u)", (unsigned)ESP.getFreeHeap());
-      break;
-    }
-    ScopedFree req_guard{req};
+    uint16_t status_code = 0x0000;
+    char status_msg[64] = "";
+    bool has_job_copy = false;
+    IppJobRecord copy = {};
+    String base_uri(a->base_uri);
 
-    if (!parse_ipp_request(br, *req)) {
-      log_printf(TAG, "Failed parsing IPP request on %s from %s (UA=%s)", path, peer_ip, ua_hdr);
+    if (!usb_ipp_has_ipp_channels()) {
+      br.drain(16384);
+      status_code = 0x0506;
+      strlcpy(status_msg, "USB printer not connected", sizeof(status_msg));
+    } else {
+      uint32_t jid = (a->op_id == 0x0006 && a->job_id > 0) ? a->job_id : 0;
+      if (jid == 0) {
+        jid = job_create(a->job_name, a->user_name, true);
+      } else {
+        job_set_processing(jid);
+      }
+
       if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-        s_stats.errors++;
+        s_stats.print_requests++;
         xSemaphoreGive(s_stats_mtx);
       }
-      break;
-    }
 
-    String ip_str = current_ip_str();
-    String ipp_host = host_hdr[0] ? String(host_hdr) : (ip_str + ":" + String(s_port));
-    String web_host = ip_str;
-    if (host_hdr[0]) {
-      String hh(host_hdr);
-      int colon = hh.indexOf(':');
-      web_host = (colon > 0) ? hh.substring(0, colon) : hh;
-    }
-    String base_uri = "ipp://" + ipp_host + "/ipp/print";
+      log_printf(TAG, "%s #%u from %s fmt=\"%s\" name=\"%s\" (%s, heap=%u)",
+                 a->op_id == 0x0002 ? "Print-Job" : "Send-Document",
+                 jid, a->peer_ip, a->doc_format,
+                 a->job_name[0] ? a->job_name : "AirPrint Job",
+                 a->user_name[0] ? a->user_name : "AirPrint",
+                 (unsigned)ESP.getFreeHeap());
 
-    bool send_ok = false;
-
-    if (req->op_id == 0x000B) {
-      // Get-Printer-Attributes
-      br.drain();
-      size_t resp_len = 0;
-      {
-        ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-        if (!lk.locked || !s_shared_resp) break;
-        IppResp resp;
-        resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-        build_get_printer_attributes(resp, *req, base_uri, web_host);
-        resp_len = resp.len;
-        send_ok = send_http_ipp_response(fd, resp, keep_alive);
-      }
-      static uint32_t s_last_gpa_ms = 0;
-      static size_t s_last_gpa_cnt = 9999;
-      static size_t s_last_gpa_len = 0;
-      uint32_t now = millis();
-      if (req->req_attr_count != s_last_gpa_cnt || resp_len != s_last_gpa_len || (now - s_last_gpa_ms >= 3000)) {
-        s_last_gpa_ms = now;
-        s_last_gpa_cnt = req->req_attr_count;
-        s_last_gpa_len = resp_len;
-        char sum[160];
-        format_gpa_summary(*req, sum, sizeof(sum));
-        log_printf(TAG, "Get-Printer-Attributes from %s req=%s -> %u B (UA=\"%s\")",
-                   peer_ip, sum, (unsigned)resp_len, ua_hdr[0] ? ua_hdr : "-");
-      }
-      if (resp_len >= IPP_RESP_BUF_SIZE - 8) {
-        log_printf(TAG, "WARN: IPP response buffer near limit (%u/%u B)!",
-                   (unsigned)resp_len, (unsigned)IPP_RESP_BUF_SIZE);
-      }
-    } else if (req->op_id == 0x0004) {
-      // Validate-Job
-      br.drain();
-      log_printf(TAG, "Validate-Job from %s fmt=\"%s\" user=\"%s\" (UA=\"%s\")",
-                 peer_ip, req->doc_format, req->user_name, ua_hdr);
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
-    } else if (req->op_id == 0x0005) {
-      // Create-Job (used by iPhone/iPad/macOS AirPrint before Send-Document)
-      br.drain();
-      bool usb_ok = usb_ipp_has_ipp_channels();
-      IppJobRecord copy = {};
-      if (usb_ok) {
-        uint32_t jid = job_create(req->job_name, req->user_name, false);
-        log_printf(TAG, "Create-Job #%u from %s \"%s\" (%s, UA=\"%s\")", jid, peer_ip,
-                   req->job_name[0] ? req->job_name : "AirPrint Job",
-                   req->user_name[0] ? req->user_name : "AirPrint", ua_hdr);
-        if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-          if (IppJobRecord *j = find_job_locked(jid)) copy = *j;
-          xSemaphoreGive(s_stats_mtx);
-        }
-      }
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      if (!usb_ok) {
-        resp.begin(req->ver_maj, req->ver_min, 0x0506, req->req_id, "Printer not connected");
-      } else {
-        resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
-        emit_job_attrs(resp, copy, base_uri);
-      }
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
-    } else if (req->op_id == 0x0002 || req->op_id == 0x0006) {
-      // Print-Job (0x0002) or Send-Document (0x0006)
-      // IMPORTANT: Never hold s_resp_mtx while streaming raster to USB!
-      uint16_t status_code = 0x0000;
-      char status_msg[64] = "";
-      bool has_job_copy = false;
-      IppJobRecord copy = {};
-
-      if (!usb_ipp_has_ipp_channels()) {
+      int ch = usb_ipp_acquire(30000);
+      if (ch < 0) {
         br.drain(16384);
-        keep_alive = false;
-        status_code = 0x0506;
-        strlcpy(status_msg, "USB printer not connected", sizeof(status_msg));
-      } else if (req->op_id == 0x0006 && br.done) {
-        // Empty Send-Document (last-document=true close-out)
-        uint32_t jid = req->job_id;
-        log_printf(TAG, "Send-Document #%u (empty close) from %s", jid, peer_ip);
+        job_finish(jid, 8, "aborted", "printer-busy", 0, 0);
+        status_code = 0x0507;
+        strlcpy(status_msg, "Printer busy", sizeof(status_msg));
+      } else {
+        volatile bool *cancel_ptr = job_get_cancel_ptr(jid);
+        PrintProgressCtx pctx = { jid };
+        uint32_t t0 = millis();
+
+        RasterConvertResult cr = raster_stream_to_usb(
+            ch, body_read_cb, &br, cancel_ptr, on_print_progress, &pctx);
+
+        usb_ipp_release(ch);
+
+        if (!br.done && !br.err) br.drain(65536);
+
+        uint32_t dt = millis() - t0;
+        if (cr.ok) {
+          uint32_t kbps = dt > 0 ? (uint32_t)((uint64_t)cr.usb_bytes * 1000ULL / ((uint64_t)dt * 1024ULL)) : 0;
+          log_printf(TAG, "Job #%u DONE: %u page(s), %u B in -> %u B USB in %u ms (%u KB/s, heap=%u)",
+                     jid, cr.pages, cr.input_bytes, cr.usb_bytes, dt, kbps, (unsigned)ESP.getFreeHeap());
+          job_finish(jid, 9, "completed", "job-completed-successfully", cr.pages, cr.usb_bytes);
+          status_code = 0x0000;
+        } else if (a->op_id == 0x0006 && cr.input_bytes == 0 && a->last_document) {
+          log_printf(TAG, "Send-Document #%u (chunked empty close) from %s", jid, a->peer_ip);
+          job_finish(jid, 9, "completed", "job-completed-successfully", 0, 0);
+          status_code = 0x0000;
+        } else {
+          bool canceled = (cancel_ptr && *cancel_ptr);
+          log_printf(TAG, "Job #%u %s: %s (%u B in, %u B USB, %u ms)",
+                     jid, canceled ? "CANCELED" : "FAILED", cr.error, cr.input_bytes, cr.usb_bytes, dt);
+          if (!canceled && s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+            s_stats.errors++;
+            xSemaphoreGive(s_stats_mtx);
+          }
+          job_finish(jid, canceled ? 7 : 8,
+                     canceled ? "canceled" : "aborted",
+                     canceled ? "job-canceled-by-user" : "aborted-by-system",
+                     cr.pages, cr.usb_bytes);
+          status_code = canceled ? 0x0000 : 0x0504;
+          strlcpy(status_msg, cr.error, sizeof(status_msg));
+        }
+
         if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
           if (IppJobRecord *j = find_job_locked(jid)) {
-            if (j->ipp_state == 3) {
-              j->ipp_state = 9;
-              strlcpy(j->state_str, "completed", sizeof(j->state_str));
-              strlcpy(j->reason, "job-completed-successfully", sizeof(j->reason));
-              j->completed_s = uptime_s();
-            }
             copy = *j;
             has_job_copy = true;
           }
           xSemaphoreGive(s_stats_mtx);
         }
-      } else {
-        uint32_t jid = (req->op_id == 0x0006 && req->job_id > 0) ? req->job_id : 0;
-        if (jid == 0) {
-          jid = job_create(req->job_name, req->user_name, true);
-        } else {
-          job_set_processing(jid);
-        }
-
-        if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-          s_stats.print_requests++;
-          xSemaphoreGive(s_stats_mtx);
-        }
-
-        log_printf(TAG, "%s #%u fmt=\"%s\" name=\"%s\" (%s)",
-                   req->op_id == 0x0002 ? "Print-Job" : "Send-Document",
-                   jid, req->doc_format,
-                   req->job_name[0] ? req->job_name : "AirPrint Job",
-                   req->user_name[0] ? req->user_name : "AirPrint");
-
-        // Increase socket receive timeout during raster streaming
-        struct timeval ptv;
-        ptv.tv_sec = 60;
-        ptv.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ptv, sizeof(ptv));
-
-        int ch = usb_ipp_acquire(30000);
-        if (ch < 0) {
-          br.drain(16384);
-          keep_alive = false;
-          job_finish(jid, 8, "aborted", "printer-busy", 0, 0);
-          status_code = 0x0507;
-          strlcpy(status_msg, "Printer busy", sizeof(status_msg));
-        } else {
-          volatile bool *cancel_ptr = job_get_cancel_ptr(jid);
-          PrintProgressCtx pctx = { jid };
-          uint32_t t0 = millis();
-
-          RasterConvertResult cr = raster_stream_to_usb(
-              ch, body_read_cb, &br, cancel_ptr, on_print_progress, &pctx);
-
-          usb_ipp_release(ch);
-
-          // Drain any trailing bytes cleanly so HTTP keep-alive stays synced
-          if (!br.done && !br.err) br.drain(65536);
-          if (!br.done) keep_alive = false;
-
-          uint32_t dt = millis() - t0;
-          if (cr.ok) {
-            log_printf(TAG, "Job #%u DONE: %u page(s), %u B in -> %u B USB in %u ms",
-                       jid, cr.pages, cr.input_bytes, cr.usb_bytes, dt);
-            job_finish(jid, 9, "completed", "job-completed-successfully", cr.pages, cr.usb_bytes);
-            status_code = 0x0000;
-          } else if (req->op_id == 0x0006 && cr.input_bytes == 0 && req->last_document) {
-            // Chunked empty Send-Document close-out
-            log_printf(TAG, "Send-Document #%u (chunked empty close) from %s", jid, peer_ip);
-            job_finish(jid, 9, "completed", "job-completed-successfully", 0, 0);
-            status_code = 0x0000;
-          } else {
-            bool canceled = (cancel_ptr && *cancel_ptr);
-            log_printf(TAG, "Job #%u %s: %s (%u B in, %u B USB)",
-                       jid, canceled ? "CANCELED" : "FAILED", cr.error, cr.input_bytes, cr.usb_bytes);
-            if (!canceled && s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-              s_stats.errors++;
-              xSemaphoreGive(s_stats_mtx);
-            }
-            job_finish(jid, canceled ? 7 : 8,
-                       canceled ? "canceled" : "aborted",
-                       canceled ? "job-canceled-by-user" : "aborted-by-system",
-                       cr.pages, cr.usb_bytes);
-            status_code = canceled ? 0x0000 : 0x0504;
-            strlcpy(status_msg, cr.error, sizeof(status_msg));
-          }
-
-          if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (IppJobRecord *j = find_job_locked(jid)) {
-              copy = *j;
-              has_job_copy = true;
-            }
-            xSemaphoreGive(s_stats_mtx);
-          }
-        }
-        // Restore idle timeout
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
       }
-
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      resp.begin(req->ver_maj, req->ver_min, status_code, req->req_id, status_msg[0] ? status_msg : nullptr);
-      if (has_job_copy) emit_job_attrs(resp, copy, base_uri);
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
-    } else if (req->op_id == 0x0009) {
-      // Get-Job-Attributes
-      br.drain();
-      IppJobRecord copy = {};
-      bool found = false;
-      if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (IppJobRecord *j = find_job_locked(req->job_id)) {
-          copy = *j;
-          found = true;
-        }
-        xSemaphoreGive(s_stats_mtx);
-      }
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      if (found) {
-        resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
-        emit_job_attrs(resp, copy, base_uri);
-      } else {
-        resp.begin(req->ver_maj, req->ver_min, 0x0406, req->req_id, "Job not found");
-      }
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
-    } else if (req->op_id == 0x000A) {
-      // Get-Jobs
-      br.drain();
-      bool want_completed = (strcmp(req->which_jobs, "completed") == 0);
-      bool want_all = (strcmp(req->which_jobs, "all") == 0);
-      IppJobRecord *snap = (IppJobRecord *)malloc(sizeof(IppJobRecord) * PROXY_MAX_JOBS);
-      ScopedFree snap_guard{snap};
-      size_t n = 0;
-      if (snap && s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-        n = s_job_count;
-        memcpy(snap, s_jobs, n * sizeof(IppJobRecord));
-        xSemaphoreGive(s_stats_mtx);
-      }
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
-      for (size_t i = 0; i < n; i++) {
-        bool is_done = (snap[i].ipp_state >= 7);
-        if (want_all || (want_completed && is_done) || (!want_completed && !is_done)) {
-          emit_job_attrs(resp, snap[i], base_uri);
-        }
-      }
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
-    } else if (req->op_id == 0x0008 || req->op_id == 0x0027) {
-      // Cancel-Job (0x0008) or Cancel-My-Jobs (0x0027)
-      br.drain();
-      uint32_t target_id = req->job_id;
-      if (req->op_id == 0x0027 && target_id == 0) {
-        ProxyStats st_now;
-        ipp_proxy_get_stats(&st_now);
-        target_id = st_now.active_job_id;
-      }
-      bool ok = target_id > 0 ? job_request_cancel(target_id) : (req->op_id == 0x0027);
-      log_printf(TAG, "%s #%u from %s -> %s",
-                 req->op_id == 0x0008 ? "Cancel-Job" : "Cancel-My-Jobs",
-                 target_id, peer_ip, ok ? "OK" : "not found");
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      resp.begin(req->ver_maj, req->ver_min, ok ? 0x0000 : 0x0406, req->req_id);
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
-    } else if (req->op_id == 0x003B) {
-      // Close-Job (0x003B — sent by iOS/macOS AirPrint after Create-Job)
-      br.drain();
-      bool found = false;
-      if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (IppJobRecord *j = find_job_locked(req->job_id)) {
-          found = true;
-          if (j->ipp_state == 3) {
-            j->ipp_state = 9;
-            strlcpy(j->state_str, "completed", sizeof(j->state_str));
-            strlcpy(j->reason, "job-completed-successfully", sizeof(j->reason));
-            j->completed_s = uptime_s();
-          }
-        }
-        xSemaphoreGive(s_stats_mtx);
-      }
-      log_printf(TAG, "Close-Job #%u from %s -> %s", req->job_id, peer_ip, found ? "OK" : "not found");
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      resp.begin(req->ver_maj, req->ver_min, found ? 0x0000 : 0x0406, req->req_id);
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
-    } else if (req->op_id == 0x003C) {
-      // Identify-Printer -> flash onboard RGB LED!
-      br.drain();
-      log_printf(TAG, "Identify-Printer requested -> flashing RGB LED");
-      rgb_led_identify(2600);
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
-    } else {
-      br.drain();
-      log_printf(TAG, "Unsupported IPP op 0x%04X from %s", req->op_id, peer_ip);
-      ScopedMutex lk(s_resp_mtx, pdMS_TO_TICKS(10000));
-      if (!lk.locked || !s_shared_resp) break;
-      IppResp resp;
-      resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
-      resp.begin(req->ver_maj, req->ver_min, 0x0501, req->req_id, "Operation not supported");
-      resp.end();
-      send_ok = send_http_ipp_response(fd, resp, keep_alive);
     }
 
-    if (!send_ok) break;
-  }
-}
-
-static void worker_task(void *arg) {
-  int fd = (int)(intptr_t)arg;
-  if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-    s_stats.active_connections++;
-    xSemaphoreGive(s_stats_mtx);
+    IppResp resp;
+    resp.init(resp_buf, PRINT_RESP_BUF_SIZE);
+    resp.begin(a->ver_maj, a->ver_min, status_code, a->req_id, status_msg[0] ? status_msg : nullptr);
+    if (has_job_copy) emit_job_attrs(resp, copy, base_uri);
+    resp.end();
+    send_http_ipp_response(fd, resp, false);
   }
 
-  handle_client_connection(fd);
+  free(sr);
+  free(resp_buf);
+  free(a);
+
   shutdown(fd, SHUT_RDWR);
   close(fd);
 
@@ -1547,11 +1216,407 @@ static void worker_task(void *arg) {
     if (s_stats.active_connections > 0) s_stats.active_connections--;
     xSemaphoreGive(s_stats_mtx);
   }
-  xSemaphoreGive(s_worker_sem);
+  xSemaphoreGive(s_print_sem);
   vTaskDelete(nullptr);
 }
 
-static void accept_task(void *arg) {
+struct ClientSlot {
+  int fd;
+  uint32_t last_active_ms;
+  char peer_ip[20];
+};
+
+enum ReqAction {
+  REQ_KEEP = 0,
+  REQ_CLOSE = 1,
+  REQ_DETACHED = 2
+};
+
+// Handles a single HTTP/IPP request on an already-readable socket inside ipp_srv_task.
+// Fast metadata/status ops complete in 1-5 ms without blocking; streaming Print-Job /
+// Send-Document ops are handed off to print_worker_task and return REQ_DETACHED.
+static ReqAction handle_single_request(ClientSlot &slot, bool sr_already_init) {
+  int fd = slot.fd;
+  SockReader *sr = s_shared_sr;
+  if (!sr_already_init) sr->init(fd);
+
+  char req_line[256];
+  int rl = sr->read_line(req_line, sizeof(req_line));
+  if (rl <= 0) return REQ_CLOSE;
+
+  char method[16] = "";
+  char path[128] = "";
+  char proto[16] = "";
+  sscanf(req_line, "%15s %127s %15s", method, path, proto);
+
+  bool is_chunked = false;
+  bool expect_100 = false;
+  int64_t content_length = -1;
+  bool keep_alive = (strcasecmp(proto, "HTTP/1.0") != 0);
+  char host_hdr[96] = "";
+  char ua_hdr[80] = "";
+
+  char hline[256];
+  while (true) {
+    int hl = sr->read_line(hline, sizeof(hline));
+    if (hl < 0) return REQ_CLOSE;
+    if (hl == 0) break;
+    char *colon = strchr(hline, ':');
+    if (!colon) continue;
+    *colon = '\0';
+    char *val = colon + 1;
+    while (*val == ' ' || *val == '\t') val++;
+    if (strcasecmp(hline, "Content-Length") == 0) {
+      content_length = strtoll(val, nullptr, 10);
+    } else if (strcasecmp(hline, "Transfer-Encoding") == 0) {
+      if (strcasestr(val, "chunked")) is_chunked = true;
+    } else if (strcasecmp(hline, "Expect") == 0) {
+      if (strcasestr(val, "100-continue")) expect_100 = true;
+    } else if (strcasecmp(hline, "Connection") == 0) {
+      if (strcasestr(val, "close")) keep_alive = false;
+      else if (strcasestr(val, "keep-alive")) keep_alive = true;
+    } else if (strcasecmp(hline, "Host") == 0) {
+      strlcpy(host_hdr, val, sizeof(host_hdr));
+    } else if (strcasecmp(hline, "User-Agent") == 0) {
+      strlcpy(ua_hdr, val, sizeof(ua_hdr));
+    }
+  }
+
+  if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+    s_stats.total_requests++;
+    xSemaphoreGive(s_stats_mtx);
+  }
+
+  // CORS preflight (used by Svelte Web UI on port 80 calling port 631)
+  if (strcasecmp(method, "OPTIONS") == 0) {
+    const char *cors =
+        "HTTP/1.1 204 No Content\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type\r\n"
+        "Access-Control-Max-Age: 86400\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    return sock_write_all(fd, (const uint8_t *)cors, strlen(cors)) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  if (strcasecmp(method, "GET") == 0) {
+    if (strcmp(path, "/icon.png") == 0) {
+      String loc = "http://" + current_ip_str() + "/icon.png";
+      char r302[256];
+      int n = snprintf(r302, sizeof(r302),
+                       "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                       loc.c_str());
+      sock_write_all(fd, (const uint8_t *)r302, (size_t)n);
+      return REQ_CLOSE;
+    }
+    const char *msg = "HP LaserJet M15a AirPrint IPP Server\n";
+    char resp_txt[256];
+    int n = snprintf(resp_txt, sizeof(resp_txt),
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                     "Access-Control-Allow-Origin: *\r\n"
+                     "Content-Length: %u\r\nConnection: close\r\n\r\n%s",
+                     (unsigned)strlen(msg), msg);
+    sock_write_all(fd, (const uint8_t *)resp_txt, (size_t)n);
+    return REQ_CLOSE;
+  }
+
+  if (strcasecmp(method, "POST") != 0) {
+    const char *m405 = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    sock_write_all(fd, (const uint8_t *)m405, strlen(m405));
+    return REQ_CLOSE;
+  }
+
+  if (expect_100) {
+    const char *c100 = "HTTP/1.1 100 Continue\r\n\r\n";
+    if (!sock_write_all(fd, (const uint8_t *)c100, strlen(c100))) return REQ_CLOSE;
+  }
+
+  HttpBodyReader br;
+  br.init(sr, is_chunked, content_length);
+
+  IppRequest *req = s_shared_req;
+  if (!parse_ipp_request(br, *req)) {
+    log_printf(TAG, "Failed parsing IPP request on %s from %s (UA=%s)", path, slot.peer_ip, ua_hdr);
+    if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+      s_stats.errors++;
+      xSemaphoreGive(s_stats_mtx);
+    }
+    return REQ_CLOSE;
+  }
+
+  String ip_str = current_ip_str();
+  String ipp_host = host_hdr[0] ? String(host_hdr) : (ip_str + ":" + String(s_port));
+  String web_host = ip_str;
+  if (host_hdr[0]) {
+    String hh(host_hdr);
+    int colon = hh.indexOf(':');
+    web_host = (colon > 0) ? hh.substring(0, colon) : hh;
+  }
+  String base_uri = "ipp://" + ipp_host + "/ipp/print";
+
+  IppResp resp;
+  resp.init(s_shared_resp, IPP_RESP_BUF_SIZE);
+
+  if (req->op_id == 0x000B) {
+    // Get-Printer-Attributes
+    br.drain();
+    build_get_printer_attributes(resp, *req, base_uri, web_host);
+    bool sent = send_http_ipp_response(fd, resp, keep_alive);
+    static uint32_t s_last_gpa_ms = 0;
+    static size_t s_last_gpa_cnt = 9999;
+    static size_t s_last_gpa_len = 0;
+    uint32_t now = millis();
+    if (req->req_attr_count != s_last_gpa_cnt || resp.len != s_last_gpa_len || (now - s_last_gpa_ms >= 3000)) {
+      s_last_gpa_ms = now;
+      s_last_gpa_cnt = req->req_attr_count;
+      s_last_gpa_len = resp.len;
+      char sum[160];
+      format_gpa_summary(*req, sum, sizeof(sum));
+      log_printf(TAG, "Get-Printer-Attributes from %s req=%s -> %u B (UA=\"%s\")",
+                 slot.peer_ip, sum, (unsigned)resp.len, ua_hdr[0] ? ua_hdr : "-");
+    }
+    if (resp.len >= IPP_RESP_BUF_SIZE - 8) {
+      log_printf(TAG, "WARN: IPP response buffer near limit (%u/%u B)!",
+                 (unsigned)resp.len, (unsigned)IPP_RESP_BUF_SIZE);
+    }
+    return (sent && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  if (req->op_id == 0x0004) {
+    // Validate-Job
+    br.drain();
+    log_printf(TAG, "Validate-Job from %s fmt=\"%s\" user=\"%s\" (UA=\"%s\")",
+               slot.peer_ip, req->doc_format, req->user_name, ua_hdr);
+    resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
+    resp.end();
+    return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  if (req->op_id == 0x0005) {
+    // Create-Job (used by iPhone/iPad/macOS AirPrint before Send-Document)
+    br.drain();
+    if (!usb_ipp_has_ipp_channels()) {
+      resp.begin(req->ver_maj, req->ver_min, 0x0506, req->req_id, "Printer not connected");
+      resp.end();
+    } else {
+      uint32_t jid = job_create(req->job_name, req->user_name, false);
+      log_printf(TAG, "Create-Job #%u from %s \"%s\" (%s, UA=\"%s\")", jid, slot.peer_ip,
+                 req->job_name[0] ? req->job_name : "AirPrint Job",
+                 req->user_name[0] ? req->user_name : "AirPrint", ua_hdr);
+      IppJobRecord copy = {};
+      if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (IppJobRecord *j = find_job_locked(jid)) copy = *j;
+        xSemaphoreGive(s_stats_mtx);
+      }
+      resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
+      emit_job_attrs(resp, copy, base_uri);
+      resp.end();
+    }
+    return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  if (req->op_id == 0x0002 || req->op_id == 0x0006) {
+    // Empty Send-Document close-out (Content-Length ended right at tag 0x03)
+    if (req->op_id == 0x0006 && br.done) {
+      uint32_t jid = req->job_id;
+      log_printf(TAG, "Send-Document #%u (empty close) from %s", jid, slot.peer_ip);
+      IppJobRecord copy = {};
+      bool found = false;
+      if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (IppJobRecord *j = find_job_locked(jid)) {
+          if (j->ipp_state == 3) {
+            j->ipp_state = 9;
+            strlcpy(j->state_str, "completed", sizeof(j->state_str));
+            strlcpy(j->reason, "job-completed-successfully", sizeof(j->reason));
+            j->completed_s = uptime_s();
+          }
+          copy = *j;
+          found = true;
+        }
+        xSemaphoreGive(s_stats_mtx);
+      }
+      resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
+      if (found) emit_job_attrs(resp, copy, base_uri);
+      resp.end();
+      return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+    }
+
+    // Hand off streaming Print-Job / Send-Document to dedicated print worker task
+    // so ipp_srv_task immediately resumes serving all other iOS/macOS sockets!
+    if (xSemaphoreTake(s_print_sem, 0) != pdTRUE) {
+      log_printf(TAG, "Print queue busy, rejecting %s from %s",
+                 req->op_id == 0x0002 ? "Print-Job" : "Send-Document", slot.peer_ip);
+      br.drain(16384);
+      resp.begin(req->ver_maj, req->ver_min, 0x0507, req->req_id, "Printer busy");
+      resp.end();
+      send_http_ipp_response(fd, resp, false);
+      return REQ_CLOSE;
+    }
+
+    PrintJobTaskArgs *pargs = (PrintJobTaskArgs *)calloc(1, sizeof(PrintJobTaskArgs));
+    if (!pargs) {
+      xSemaphoreGive(s_print_sem);
+      log_printf(TAG, "OOM allocating PrintJobTaskArgs (heap=%u)", (unsigned)ESP.getFreeHeap());
+      resp.begin(req->ver_maj, req->ver_min, 0x0500, req->req_id, "Out of memory");
+      resp.end();
+      send_http_ipp_response(fd, resp, false);
+      return REQ_CLOSE;
+    }
+
+    pargs->fd = fd;
+    strlcpy(pargs->peer_ip, slot.peer_ip, sizeof(pargs->peer_ip));
+    strlcpy(pargs->base_uri, base_uri.c_str(), sizeof(pargs->base_uri));
+    pargs->ver_maj = req->ver_maj;
+    pargs->ver_min = req->ver_min;
+    pargs->op_id = req->op_id;
+    pargs->req_id = req->req_id;
+    pargs->job_id = req->job_id;
+    strlcpy(pargs->job_name, req->job_name, sizeof(pargs->job_name));
+    strlcpy(pargs->user_name, req->user_name, sizeof(pargs->user_name));
+    strlcpy(pargs->doc_format, req->doc_format, sizeof(pargs->doc_format));
+    pargs->last_document = req->last_document;
+    pargs->chunked = br.chunked;
+    pargs->br_done = br.done;
+    pargs->br_err = br.err;
+    pargs->remaining = br.remaining;
+    if (sr->pos < sr->len) {
+      size_t avail = sr->len - sr->pos;
+      if (avail > sizeof(pargs->prebuf)) avail = sizeof(pargs->prebuf);
+      memcpy(pargs->prebuf, sr->buf + sr->pos, avail);
+      pargs->prebuf_len = avail;
+    }
+
+    if (xTaskCreatePinnedToCore(print_worker_task, "ipp_prn", PRINT_STACK_SIZE,
+                                pargs, 2, nullptr, 1) != pdPASS) {
+      log_printf(TAG, "Failed creating print worker task (heap=%u)", (unsigned)ESP.getFreeHeap());
+      free(pargs);
+      xSemaphoreGive(s_print_sem);
+      resp.begin(req->ver_maj, req->ver_min, 0x0500, req->req_id, "Out of memory");
+      resp.end();
+      send_http_ipp_response(fd, resp, false);
+      return REQ_CLOSE;
+    }
+
+    // Ownership of `fd` and its active_connections count now belongs to print_worker_task!
+    return REQ_DETACHED;
+  }
+
+  if (req->op_id == 0x0009) {
+    // Get-Job-Attributes
+    br.drain();
+    IppJobRecord copy = {};
+    bool found = false;
+    if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (IppJobRecord *j = find_job_locked(req->job_id)) {
+        copy = *j;
+        found = true;
+      }
+      xSemaphoreGive(s_stats_mtx);
+    }
+    if (found) {
+      resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
+      emit_job_attrs(resp, copy, base_uri);
+    } else {
+      resp.begin(req->ver_maj, req->ver_min, 0x0406, req->req_id, "Job not found");
+    }
+    resp.end();
+    return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  if (req->op_id == 0x000A) {
+    // Get-Jobs
+    br.drain();
+    bool want_completed = (strcmp(req->which_jobs, "completed") == 0);
+    bool want_all = (strcmp(req->which_jobs, "all") == 0);
+    IppJobRecord *snap = (IppJobRecord *)malloc(sizeof(IppJobRecord) * PROXY_MAX_JOBS);
+    ScopedFree snap_guard{snap};
+    size_t n = 0;
+    if (snap && s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+      n = s_job_count;
+      memcpy(snap, s_jobs, n * sizeof(IppJobRecord));
+      xSemaphoreGive(s_stats_mtx);
+    }
+    resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
+    for (size_t i = 0; i < n; i++) {
+      bool is_done = (snap[i].ipp_state >= 7);
+      if (want_all || (want_completed && is_done) || (!want_completed && !is_done)) {
+        emit_job_attrs(resp, snap[i], base_uri);
+      }
+    }
+    resp.end();
+    return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  if (req->op_id == 0x0008 || req->op_id == 0x0027) {
+    // Cancel-Job (0x0008) or Cancel-My-Jobs (0x0027)
+    br.drain();
+    uint32_t target_id = req->job_id;
+    if (req->op_id == 0x0027 && target_id == 0) {
+      ProxyStats st_now;
+      ipp_proxy_get_stats(&st_now);
+      target_id = st_now.active_job_id;
+    }
+    bool ok = target_id > 0 ? job_request_cancel(target_id) : (req->op_id == 0x0027);
+    log_printf(TAG, "%s #%u from %s -> %s",
+               req->op_id == 0x0008 ? "Cancel-Job" : "Cancel-My-Jobs",
+               target_id, slot.peer_ip, ok ? "OK" : "not found");
+    resp.begin(req->ver_maj, req->ver_min, ok ? 0x0000 : 0x0406, req->req_id);
+    resp.end();
+    return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  if (req->op_id == 0x003B) {
+    // Close-Job (0x003B — sent by iOS/macOS AirPrint after Create-Job)
+    br.drain();
+    bool found = false;
+    if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (IppJobRecord *j = find_job_locked(req->job_id)) {
+        found = true;
+        if (j->ipp_state == 3) {
+          j->ipp_state = 9;
+          strlcpy(j->state_str, "completed", sizeof(j->state_str));
+          strlcpy(j->reason, "job-completed-successfully", sizeof(j->reason));
+          j->completed_s = uptime_s();
+        }
+      }
+      xSemaphoreGive(s_stats_mtx);
+    }
+    log_printf(TAG, "Close-Job #%u from %s -> %s", req->job_id, slot.peer_ip, found ? "OK" : "not found");
+    resp.begin(req->ver_maj, req->ver_min, found ? 0x0000 : 0x0406, req->req_id);
+    resp.end();
+    return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  if (req->op_id == 0x003C) {
+    // Identify-Printer -> flash onboard RGB LED!
+    br.drain();
+    log_printf(TAG, "Identify-Printer requested -> flashing RGB LED");
+    rgb_led_identify(2600);
+    resp.begin(req->ver_maj, req->ver_min, 0x0000, req->req_id);
+    resp.end();
+    return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+  }
+
+  br.drain();
+  log_printf(TAG, "Unsupported IPP op 0x%04X from %s", req->op_id, slot.peer_ip);
+  resp.begin(req->ver_maj, req->ver_min, 0x0501, req->req_id, "Operation not supported");
+  resp.end();
+  return (send_http_ipp_response(fd, resp, keep_alive) && keep_alive) ? REQ_KEEP : REQ_CLOSE;
+}
+
+static void close_client_slot(ClientSlot &slot) {
+  if (slot.fd < 0) return;
+  shutdown(slot.fd, SHUT_RDWR);
+  close(slot.fd);
+  slot.fd = -1;
+  if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (s_stats.active_connections > 0) s_stats.active_connections--;
+    xSemaphoreGive(s_stats_mtx);
+  }
+}
+
+static void ipp_srv_task(void *arg) {
   (void)arg;
   int srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (srv < 0) {
@@ -1568,35 +1633,111 @@ static void accept_task(void *arg) {
   addr.sin_port = htons(s_port);
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
-  if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(srv, 12) < 0) {
+  if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(srv, 10) < 0) {
     log_printf(TAG, "Failed bind/listen on port %u (errno=%d)", s_port, errno);
     close(srv);
     vTaskDelete(nullptr);
     return;
   }
 
-  log_printf(TAG, "AirPrint IPP 2.0 server listening on port %u (max %d workers)", s_port, MAX_WORKERS);
+  ClientSlot slots[MAX_CLIENTS];
+  for (int i = 0; i < MAX_CLIENTS; i++) {
+    slots[i].fd = -1;
+    slots[i].last_active_ms = 0;
+    slots[i].peer_ip[0] = '\0';
+  }
+
+  log_printf(TAG, "AirPrint IPP 2.0 select() server listening on port %u (%d slots + %d print workers)",
+             s_port, MAX_CLIENTS, MAX_PRINT_WORKERS);
 
   while (true) {
-    struct sockaddr_in cli = {};
-    socklen_t clen = sizeof(cli);
-    int cfd = accept(srv, (struct sockaddr *)&cli, &clen);
-    if (cfd < 0) {
-      vTaskDelay(pdMS_TO_TICKS(20));
+    uint32_t now = millis();
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(srv, &rfds);
+    int max_fd = srv;
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+      if (slots[i].fd >= 0) {
+        if ((now - slots[i].last_active_ms) >= CLIENT_IDLE_TIMEOUT_MS) {
+          close_client_slot(slots[i]);
+          continue;
+        }
+        FD_SET(slots[i].fd, &rfds);
+        if (slots[i].fd > max_fd) max_fd = slots[i].fd;
+      }
+    }
+
+    struct timeval tv = { 0, 250000 }; // 250 ms tick to reap idle sockets promptly
+    int ready = select(max_fd + 1, &rfds, nullptr, nullptr, &tv);
+    if (ready <= 0) {
+      if (ready < 0 && errno != EINTR) {
+        // Recover cleanly if any fd became invalid
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+          if (slots[i].fd >= 0) close_client_slot(slots[i]);
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
       continue;
     }
 
-    if (xSemaphoreTake(s_worker_sem, pdMS_TO_TICKS(5000)) != pdTRUE) {
-      log_printf(TAG, "Too many concurrent IPP clients, rejecting");
-      close(cfd);
-      continue;
+    // 1) Accept new incoming TCP connection (evict oldest idle slot if full — never reject!)
+    if (FD_ISSET(srv, &rfds)) {
+      struct sockaddr_in cli = {};
+      socklen_t clen = sizeof(cli);
+      int cfd = accept(srv, (struct sockaddr *)&cli, &clen);
+      if (cfd >= 0) {
+        int one = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        struct timeval rtv = { 5, 0 };
+        struct timeval stv = { 4, 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+
+        int idx = -1;
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+          if (slots[i].fd < 0) { idx = i; break; }
+        }
+        if (idx < 0) {
+          // LRU eviction: close the oldest idle keep-alive socket to make room immediately
+          idx = 0;
+          uint32_t oldest = slots[0].last_active_ms;
+          for (int i = 1; i < MAX_CLIENTS; i++) {
+            if ((int32_t)(slots[i].last_active_ms - oldest) < 0) {
+              oldest = slots[i].last_active_ms;
+              idx = i;
+            }
+          }
+          close_client_slot(slots[idx]);
+        }
+
+        slots[idx].fd = cfd;
+        slots[idx].last_active_ms = millis();
+        inet_ntop(AF_INET, &cli.sin_addr, slots[idx].peer_ip, sizeof(slots[idx].peer_ip));
+        if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+          s_stats.active_connections++;
+          xSemaphoreGive(s_stats_mtx);
+        }
+      }
     }
 
-    if (xTaskCreatePinnedToCore(worker_task, "ipp_wkr", WORKER_STACK_SIZE,
-                                (void *)(intptr_t)cfd, 4, nullptr, 1) != pdPASS) {
-      log_printf(TAG, "Failed creating IPP worker task (heap=%u)", (unsigned)ESP.getFreeHeap());
-      close(cfd);
-      xSemaphoreGive(s_worker_sem);
+    // 2) Service all readable client slots
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+      if (slots[i].fd < 0 || !FD_ISSET(slots[i].fd, &rfds)) continue;
+
+      ReqAction act = handle_single_request(slots[i], false);
+      int pipe_guard = 0;
+      while (act == REQ_KEEP && s_shared_sr->pos < s_shared_sr->len && pipe_guard++ < 4) {
+        act = handle_single_request(slots[i], true);
+      }
+
+      if (act == REQ_KEEP) {
+        slots[i].last_active_ms = millis();
+      } else if (act == REQ_DETACHED) {
+        slots[i].fd = -1; // Owned by print_worker_task now
+      } else {
+        close_client_slot(slots[i]);
+      }
     }
   }
 }
@@ -1611,16 +1752,17 @@ bool ipp_proxy_start(uint16_t port, const char *printer_name) {
   s_port = port;
   ipp_proxy_set_printer_name(printer_name);
   if (!s_stats_mtx) s_stats_mtx = xSemaphoreCreateMutex();
-  if (!s_resp_mtx) s_resp_mtx = xSemaphoreCreateMutex();
-  if (!s_worker_sem) s_worker_sem = xSemaphoreCreateCounting(MAX_WORKERS, MAX_WORKERS);
+  if (!s_print_sem) s_print_sem = xSemaphoreCreateCounting(MAX_PRINT_WORKERS, MAX_PRINT_WORKERS);
   if (!s_shared_resp) s_shared_resp = (uint8_t *)malloc(IPP_RESP_BUF_SIZE);
-  if (!s_shared_resp) {
-    log_printf(TAG, "Failed allocating shared IPP response buffer (%u B)", (unsigned)IPP_RESP_BUF_SIZE);
+  if (!s_shared_req) s_shared_req = (IppRequest *)malloc(sizeof(IppRequest));
+  if (!s_shared_sr) s_shared_sr = (SockReader *)malloc(sizeof(SockReader));
+  if (!s_shared_resp || !s_shared_req || !s_shared_sr) {
+    log_printf(TAG, "Failed allocating IPP server buffers (heap=%u)", (unsigned)ESP.getFreeHeap());
     return false;
   }
   memset(&s_stats, 0, sizeof(s_stats));
   memset(s_jobs, 0, sizeof(s_jobs));
   s_job_count = 0;
 
-  return xTaskCreatePinnedToCore(accept_task, "ipp_srv", 4096, nullptr, 4, nullptr, 1) == pdPASS;
+  return xTaskCreatePinnedToCore(ipp_srv_task, "ipp_srv", SRV_STACK_SIZE, nullptr, 2, nullptr, 1) == pdPASS;
 }

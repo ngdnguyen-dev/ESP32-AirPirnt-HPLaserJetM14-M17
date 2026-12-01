@@ -11,6 +11,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_task_wdt.h>
 
 #include "log_ring.h"
 #include "config_store.h"
@@ -151,11 +152,21 @@ void setup() {
 
   // Start local AirPrint IPP 2.0 server + streaming URF/PWG->PWG_RASTER on port 631
   ipp_proxy_start(631, g_cfg.printer_name);
+
+  // Enable 25s Task Watchdog on loopTask so ESP32 auto-reboots instead of ever staying frozen
+  esp_task_wdt_config_t wdt_cfg = {};
+  wdt_cfg.timeout_ms = 25000;
+  wdt_cfg.idle_core_mask = (1 << 0);
+  wdt_cfg.trigger_panic = true;
+  esp_task_wdt_reconfigure(&wdt_cfg);
+  esp_task_wdt_add(nullptr);
+
   log_printf(TAG, "Ready! Web UI: http://%s/ | AirPrint: port 631",
              (g_ap_mode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str());
 }
 
 void loop() {
+  esp_task_wdt_reset();
   web_ui_loop();
   handle_boot_button();
 
@@ -187,12 +198,36 @@ void loop() {
     }
   }
 
-  // Auto-reconnect Wi-Fi STA if router rebooted
-  if (!g_ap_mode && g_cfg.wifi_ssid[0] && WiFi.status() != WL_CONNECTED) {
-    if ((int32_t)(millis() - g_wifi_retry_ms) >= 0) {
-      g_wifi_retry_ms = millis() + 10000;
-      log_printf(TAG, "Wi-Fi lost, reconnecting...");
-      WiFi.reconnect();
+  // Auto-reconnect Wi-Fi STA with hard STA reset & watchdog reboot if wedged offline
+  if (!g_ap_mode && g_cfg.wifi_ssid[0]) {
+    static uint32_t s_wifi_down_since = 0;
+    static int s_wifi_hard_resets = 0;
+    if (WiFi.status() == WL_CONNECTED) {
+      s_wifi_down_since = 0;
+      s_wifi_hard_resets = 0;
+    } else {
+      uint32_t now = millis();
+      if (s_wifi_down_since == 0) s_wifi_down_since = now;
+      if ((int32_t)(now - g_wifi_retry_ms) >= 0) {
+        g_wifi_retry_ms = now + 10000;
+        if ((now - s_wifi_down_since) >= 45000) {
+          s_wifi_hard_resets++;
+          if (s_wifi_hard_resets >= 4) {
+            log_printf(TAG, "Wi-Fi wedged offline >3m -> rebooting ESP32-S3 to recover!");
+            delay(300);
+            ESP.restart();
+          }
+          log_printf(TAG, "Wi-Fi hard STA reset #%d...", s_wifi_hard_resets);
+          WiFi.disconnect(false, false);
+          delay(150);
+          WiFi.setSleep(false);
+          WiFi.begin(g_cfg.wifi_ssid, g_cfg.wifi_pass);
+          s_wifi_down_since = now;
+        } else {
+          log_printf(TAG, "Wi-Fi lost, reconnecting...");
+          WiFi.reconnect();
+        }
+      }
     }
   }
 

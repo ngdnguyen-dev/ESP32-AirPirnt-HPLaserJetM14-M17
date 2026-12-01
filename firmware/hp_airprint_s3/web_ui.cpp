@@ -13,6 +13,7 @@
 #include <DNSServer.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <esp_task_wdt.h>
 
 static const char *TAG = "WEB";
 
@@ -441,6 +442,7 @@ static void handle_ota_upload() {
       return;
     }
     s_ota_written += written;
+    esp_task_wdt_reset();
 
     uint32_t now = millis();
     if (now - s_ota_last_led >= 160) {

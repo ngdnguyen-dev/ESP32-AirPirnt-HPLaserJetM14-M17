@@ -19,7 +19,7 @@ static constexpr uint8_t PRN_REQ_GET_DEVICE_ID = 0;
 static constexpr uint8_t PRN_REQ_GET_PORT_STATUS = 1;
 static constexpr uint8_t PRN_REQ_SOFT_RESET = 2;
 
-static constexpr size_t OUT_BUF_SIZE = 4096;
+static constexpr size_t OUT_BUF_SIZE = 8192;
 static constexpr size_t IN_BUF_SIZE = 64; // Strict single Full-Speed packet (<64B replies only)
 static constexpr size_t CTRL_BUF_SIZE = 1024;
 
