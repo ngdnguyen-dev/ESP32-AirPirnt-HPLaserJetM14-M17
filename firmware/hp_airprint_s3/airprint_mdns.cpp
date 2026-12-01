@@ -18,8 +18,8 @@ static void register_services(const char *hostname, const char *printer_name) {
   snprintf(product, sizeof(product), "(%s)", caps.make_model[0] ? caps.make_model : "HP LaserJet Pro M14-M17");
 
   const char *ty = caps.make_model[0] ? caps.make_model : "HP LaserJet M15a";
-  const char *pdl = caps.pdl[0] ? caps.pdl : "image/urf,image/pwg-raster,application/octet-stream";
-  const char *urf = caps.urf[0] ? caps.urf : "V1.4,W8,SRGB24,CP1,RS300-600,DM1,PQ4";
+  const char *pdl = caps.pdl[0] ? caps.pdl : "application/octet-stream,image/pwg-raster,image/urf";
+  const char *urf = caps.urf[0] ? caps.urf : "V1.4,W8,CP1,RS300-600,DM1,PQ3-4-5,IS1,MT1";
   const char *uuid = caps.uuid[0] ? caps.uuid : "45535033-3253-4300-8000-000000000001";
   const char *mfg = caps.usb_mfg[0] ? caps.usb_mfg : "HP";
   const char *mdl = caps.usb_mdl[0] ? caps.usb_mdl : "HP LaserJet M14-M17";
@@ -34,7 +34,7 @@ static void register_services(const char *hostname, const char *printer_name) {
     {"rp", "ipp/print"},
     {"ty", ty},
     {"product", product},
-    {"note", "ESP32-S3 AirPrint"},
+    {"note", ""},
     {"adminurl", adminurl},
     {"priority", "50"},
     {"pdl", pdl},
@@ -42,9 +42,9 @@ static void register_services(const char *hostname, const char *printer_name) {
     {"UUID", uuid},
     {"Color", caps.color ? "T" : "F"},
     {"Duplex", caps.duplex ? "T" : "F"},
-    {"Copies", "T"},
+    {"Copies", "F"},
     {"kind", "document"},
-    {"PaperMax", "legal-A4"},
+    {"PaperMax", "<legal-A4"},
     {"usb_MFG", mfg},
     {"usb_MDL", mdl},
     {"air", "none"},

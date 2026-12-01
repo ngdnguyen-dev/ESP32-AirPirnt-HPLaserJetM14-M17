@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
+#include <arpa/inet.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
@@ -20,7 +21,7 @@
 static const char *TAG = "AIRPRINT";
 
 static constexpr int MAX_WORKERS = 4;
-static constexpr size_t IPP_RESP_BUF_SIZE = 8192;
+static constexpr size_t IPP_RESP_BUF_SIZE = 12288;
 
 // Internal richer job record
 struct IppJobRecord {
@@ -79,7 +80,7 @@ static uint32_t job_create(const char *name, const char *user, bool start_proces
     } else {
       strlcpy(j.state_str, "pending", sizeof(j.state_str));
       j.ipp_state = 3;
-      strlcpy(j.reason, "none", sizeof(j.reason));
+      strlcpy(j.reason, "job-incoming", sizeof(j.reason));
     }
     xSemaphoreGive(s_stats_mtx);
   }
@@ -569,22 +570,51 @@ struct IppResp {
     beg_col(nullptr);
   }
 
-  void add_media_col(const char *attr_name, int32_t x_100mm, int32_t y_100mm) {
+  void novalue(const char *name) {
+    attr_head(0x13, name, 0);
+  }
+
+  void add_media_size(const char *attr_name, int32_t x_100mm, int32_t y_100mm) {
     beg_col(attr_name);
+    mem_i32(0x21, "x-dimension", x_100mm);
+    mem_i32(0x21, "y-dimension", y_100mm);
+    end_col();
+  }
+
+  void add_media_col(const char *attr_name, const char *pwg_name, int32_t x_100mm, int32_t y_100mm) {
+    beg_col(attr_name);
+    mem_str(0x44, "media-key", pwg_name);
     mem_beg_col("media-size");
     mem_i32(0x21, "x-dimension", x_100mm);
     mem_i32(0x21, "y-dimension", y_100mm);
     end_col();
+    mem_str(0x44, "media-size-name", pwg_name);
     mem_i32(0x21, "media-top-margin", 423);
     mem_i32(0x21, "media-bottom-margin", 423);
     mem_i32(0x21, "media-left-margin", 423);
     mem_i32(0x21, "media-right-margin", 423);
     mem_str(0x44, "media-type", "stationery");
-    mem_str(0x44, "media-source", "main");
+    mem_str(0x44, "media-source", "auto");
     end_col();
   }
 
   void end() { u8(0x03); }
+};
+
+struct PaperEntry {
+  const char *pwg;
+  int32_t w;
+  int32_t h;
+};
+
+static constexpr PaperEntry kPapers[] = {
+  { "iso_a4_210x297mm",  21000, 29700 },
+  { "iso_a5_148x210mm",  14800, 21000 },
+  { "iso_a6_105x148mm",  10500, 14800 },
+  { "jis_b5_182x257mm",  18200, 25700 },
+  { "na_letter_8.5x11in", 21590, 27940 },
+  { "iso_c5_162x229mm",  16200, 22900 },
+  { "iso_dl_110x220mm",  11000, 22000 },
 };
 
 static void emit_job_attrs(IppResp &r, const IppJobRecord &j, const String &base_uri) {
@@ -607,7 +637,7 @@ static void emit_job_attrs(IppResp &r, const IppJobRecord &j, const String &base
   r.str(0x45, "job-printer-uri", base_uri.c_str());
 }
 
-static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
+static void build_get_printer_attributes(IppResp &r, const IppRequest &req, const String &base_uri, const String &web_host) {
   UsbPrinterInfo u;
   usb_ipp_get_info(&u);
   PrinterCaps c;
@@ -623,25 +653,30 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
 
   int pstate = 3; // idle
   const char *reason = "none";
+  const char *state_msg = "Ready";
   if (!u.has_raw_printer) {
     pstate = 5;
-    reason = "connecting-to-device";
+    reason = "offline-report";
+    state_msg = "Printer not connected";
   } else if (ps.active_job_id != 0) {
     pstate = 4; // processing
     reason = "none";
+    state_msg = "Printing";
   } else if (port_st & 0x20) {
     pstate = 5;
     reason = "media-empty";
+    state_msg = "Out of paper";
   } else if (!(port_st & 0x08)) {
     pstate = 5;
     reason = "other-error";
+    state_msg = "Printer error";
   } else if (c.toner_level >= 0 && c.toner_level <= 10) {
     reason = "toner-low-warning";
+    state_msg = "Toner low";
   }
 
-  String ip = current_ip_str();
-  String uri = "ipp://" + ip + ":" + String(s_port) + "/ipp/print";
-  String more_info = "http://" + ip + "/";
+  String more_info = "http://" + web_host + "/";
+  String icon_uri = "http://" + web_host + "/icon.png";
   String urn_uuid = String("urn:uuid:") + (c.uuid[0] ? c.uuid : "45535033-3253-4300-8000-000000000001");
 
   const char *pname = s_printer_name[0] ? s_printer_name : "HP LaserJet M15a";
@@ -650,7 +685,7 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
   r.begin(req.ver_maj, req.ver_min, 0x0000, req.req_id);
   r.group(0x04); // printer-attributes-tag
 
-  r.str(0x45, "printer-uri-supported", uri.c_str());
+  r.str(0x45, "printer-uri-supported", base_uri.c_str());
   r.str(0x44, "uri-security-supported", "none");
   r.str(0x44, "uri-authentication-supported", "none");
   r.str(0x42, "printer-name", pname);
@@ -660,19 +695,28 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
   r.str(0x42, "printer-dns-sd-name", pname);
   r.str(0x45, "printer-uuid", urn_uuid.c_str());
   r.str(0x45, "printer-more-info", more_info.c_str());
+  r.str(0x45, "printer-icons", icon_uri.c_str());
+  r.str(0x45, "printer-supply-info-uri", more_info.c_str());
+  r.str(0x44, "printer-kind", "document");
+  r.str(0x44, "printer-get-attributes-supported", "document-format");
   if (u.ieee1284_id[0]) {
     r.str(0x41, "printer-device-id", u.ieee1284_id);
   }
 
   r.i32(0x23, "printer-state", pstate);
   r.str(0x44, "printer-state-reasons", reason);
+  r.str(0x41, "printer-state-message", state_msg);
+  r.i32(0x21, "printer-state-change-time", 0);
+  r.i32(0x21, "printer-config-change-time", 0);
   r.boolean("printer-is-accepting-jobs", u.has_raw_printer);
   r.i32(0x21, "queued-job-count", ps.active_job_id ? 1 : 0);
-  r.i32(0x21, "printer-up-time", (int32_t)uptime_s());
+  r.i32(0x21, "printer-up-time", (int32_t)(uptime_s() + 1));
   r.i32(0x21, "pages-per-minute", 18);
 
   r.str(0x44, "ipp-versions-supported", "1.1");
   r.str(0x44, nullptr, "2.0");
+  r.str(0x44, "ipp-features-supported", "airprint-1.4");
+  r.str(0x44, nullptr, "ipp-everywhere");
 
   r.i32(0x23, "operations-supported", 0x0002); // Print-Job
   r.i32(0x23, nullptr, 0x0004);                // Validate-Job
@@ -682,31 +726,65 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
   r.i32(0x23, nullptr, 0x0009);                // Get-Job-Attributes
   r.i32(0x23, nullptr, 0x000A);                // Get-Jobs
   r.i32(0x23, nullptr, 0x000B);                // Get-Printer-Attributes
+  r.i32(0x23, nullptr, 0x0027);                // Cancel-My-Jobs
+  r.i32(0x23, nullptr, 0x003B);                // Close-Job
   r.i32(0x23, nullptr, 0x003C);                // Identify-Printer
 
   r.str(0x47, "charset-configured", "utf-8");
-  r.str(0x47, "charset-supported", "utf-8");
+  r.str(0x47, "charset-supported", "us-ascii");
+  r.str(0x47, nullptr, "utf-8");
   r.str(0x48, "natural-language-configured", "en");
   r.str(0x48, "generated-natural-language-supported", "en");
 
   r.str(0x49, "document-format-default", "application/octet-stream");
-  r.str(0x49, "document-format-supported", "image/urf");
+  r.str(0x49, "document-format-supported", "application/octet-stream");
   r.str(0x49, nullptr, "image/pwg-raster");
-  r.str(0x49, nullptr, "application/octet-stream");
+  r.str(0x49, nullptr, "image/urf");
 
   r.str(0x44, "compression-supported", "none");
   r.str(0x44, "pdl-override-supported", "attempted");
+  r.boolean("job-ids-supported", true);
+  r.boolean("multiple-document-jobs-supported", false);
+  r.str(0x44, "multiple-document-handling-supported", "separate-documents-uncollated-copies");
+  r.i32(0x21, "multiple-operation-time-out", 60);
+  r.str(0x44, "multiple-operation-time-out-action", "abort-job");
+  r.boolean("page-ranges-supported", false);
+  r.boolean("preferred-attributes-supported", false);
+  r.str(0x44, "which-jobs-supported", "completed");
+  r.str(0x44, nullptr, "not-completed");
+  r.str(0x44, nullptr, "all");
+
+  r.str(0x44, "job-creation-attributes-supported", "copies");
+  r.str(0x44, nullptr, "finishings");
+  r.str(0x44, nullptr, "media");
+  r.str(0x44, nullptr, "media-col");
+  r.str(0x44, nullptr, "orientation-requested");
+  r.str(0x44, nullptr, "output-bin");
+  r.str(0x44, nullptr, "print-color-mode");
+  r.str(0x44, nullptr, "print-content-optimize");
+  r.str(0x44, nullptr, "print-quality");
+  r.str(0x44, nullptr, "print-rendering-intent");
+  r.str(0x44, nullptr, "printer-resolution");
+  r.str(0x44, nullptr, "sides");
 
   r.boolean("color-supported", false);
   r.str(0x44, "print-color-mode-default", "monochrome");
   r.str(0x44, "print-color-mode-supported", "monochrome");
-  r.str(0x44, nullptr, "auto");
 
   r.str(0x44, "sides-default", "one-sided");
   r.str(0x44, "sides-supported", "one-sided");
 
   r.i32(0x21, "copies-default", 1);
-  r.range("copies-supported", 1, 99);
+  r.range("copies-supported", 1, 1); // Matches URF CP1 (client repeats pages)
+
+  r.i32(0x23, "finishings-default", 3);
+  r.i32(0x23, "finishings-supported", 3);
+  r.str(0x44, "output-bin-default", "face-up");
+  r.str(0x44, "output-bin-supported", "face-up");
+  r.str(0x44, "print-content-optimize-default", "auto");
+  r.str(0x44, "print-content-optimize-supported", "auto");
+  r.str(0x44, "print-rendering-intent-default", "auto");
+  r.str(0x44, "print-rendering-intent-supported", "auto");
 
   r.i32(0x23, "print-quality-default", 4);
   r.i32(0x23, "print-quality-supported", 3);
@@ -715,22 +793,20 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
 
   r.i32(0x23, "orientation-requested-default", 3);
   r.i32(0x23, "orientation-requested-supported", 3);
-  r.i32(0x23, nullptr, 4);
-  r.i32(0x23, nullptr, 5);
-  r.i32(0x23, nullptr, 6);
 
   r.resolution("printer-resolution-default", 600, 600);
   r.resolution("printer-resolution-supported", 300, 300);
   r.resolution(nullptr, 600, 600);
 
-  // Apple AirPrint URF capabilities
+  // Apple AirPrint URF capabilities (strictly matches mDNS URF & Color=F / Copies=F)
   r.str(0x44, "urf-supported", "V1.4");
   r.str(0x44, nullptr, "W8");
-  r.str(0x44, nullptr, "SRGB24");
   r.str(0x44, nullptr, "CP1");
   r.str(0x44, nullptr, "RS300-600");
   r.str(0x44, nullptr, "DM1");
+  r.str(0x44, nullptr, "PQ3");
   r.str(0x44, nullptr, "PQ4");
+  r.str(0x44, nullptr, "PQ5");
   r.str(0x44, nullptr, "IS1");
   r.str(0x44, nullptr, "MT1");
 
@@ -741,52 +817,62 @@ static void build_get_printer_attributes(IppResp &r, const IppRequest &req) {
   r.str(0x44, "pwg-raster-document-sheet-back", "normal");
 
   // Media sizes & margins (423 = 4.23 mm = 12 pt = 1/6 inch)
-  r.str(0x44, "media-default", "iso_a4_210x297mm");
-  r.str(0x44, "media-ready", "iso_a4_210x297mm");
-  r.str(0x44, "media-supported", "iso_a4_210x297mm");
-  r.str(0x44, nullptr, "iso_a5_148x210mm");
-  r.str(0x44, nullptr, "iso_a6_105x148mm");
-  r.str(0x44, nullptr, "jis_b5_182x257mm");
-  r.str(0x44, nullptr, "na_letter_8.5x11in");
-  r.str(0x44, nullptr, "iso_c5_162x229mm");
-  r.str(0x44, nullptr, "iso_dl_110x220mm");
+  const size_t npapers = sizeof(kPapers) / sizeof(kPapers[0]);
+  r.str(0x44, "media-default", kPapers[0].pwg);
+  for (size_t i = 0; i < npapers; i++) {
+    r.str(0x44, i == 0 ? "media-ready" : nullptr, kPapers[i].pwg);
+  }
+  for (size_t i = 0; i < npapers; i++) {
+    r.str(0x44, i == 0 ? "media-supported" : nullptr, kPapers[i].pwg);
+  }
+  for (size_t i = 0; i < npapers; i++) {
+    r.add_media_size(i == 0 ? "media-size-supported" : nullptr, kPapers[i].w, kPapers[i].h);
+  }
   r.str(0x44, "media-type-supported", "stationery");
-  r.str(0x44, "media-source-supported", "main");
-  r.str(0x44, nullptr, "auto");
+  r.str(0x44, "media-source-supported", "auto");
   r.i32(0x21, "media-top-margin-supported", 423);
   r.i32(0x21, "media-bottom-margin-supported", 423);
   r.i32(0x21, "media-left-margin-supported", 423);
   r.i32(0x21, "media-right-margin-supported", 423);
 
-  r.str(0x44, "media-col-supported", "media-size");
-  r.str(0x44, nullptr, "media-top-margin");
-  r.str(0x44, nullptr, "media-bottom-margin");
+  r.str(0x44, "media-col-supported", "media-bottom-margin");
+  r.str(0x44, nullptr, "media-key");
   r.str(0x44, nullptr, "media-left-margin");
   r.str(0x44, nullptr, "media-right-margin");
-  r.str(0x44, nullptr, "media-type");
+  r.str(0x44, nullptr, "media-size");
+  r.str(0x44, nullptr, "media-size-name");
   r.str(0x44, nullptr, "media-source");
+  r.str(0x44, nullptr, "media-top-margin");
+  r.str(0x44, nullptr, "media-type");
 
-  r.add_media_col("media-col-default", 21000, 29700);
-  r.add_media_col("media-col-ready", 21000, 29700);
-  r.add_media_col("media-col-database", 21000, 29700); // A4
-  r.add_media_col(nullptr, 14800, 21000);             // A5
-  r.add_media_col(nullptr, 10500, 14800);             // A6
-  r.add_media_col(nullptr, 18200, 25700);             // JIS B5
-  r.add_media_col(nullptr, 21590, 27940);             // US Letter
-  r.add_media_col(nullptr, 16200, 22900);             // C5 Envelope
-  r.add_media_col(nullptr, 11000, 22000);             // DL Envelope
+  r.add_media_col("media-col-default", kPapers[0].pwg, kPapers[0].w, kPapers[0].h);
+  for (size_t i = 0; i < npapers; i++) {
+    r.add_media_col(i == 0 ? "media-col-ready" : nullptr, kPapers[i].pwg, kPapers[i].w, kPapers[i].h);
+  }
+  for (size_t i = 0; i < npapers; i++) {
+    r.add_media_col(i == 0 ? "media-col-database" : nullptr, kPapers[i].pwg, kPapers[i].w, kPapers[i].h);
+  }
 
   r.str(0x44, "identify-actions-default", "flash");
   r.str(0x44, "identify-actions-supported", "flash");
 
   // Expose live hardware-pagecount-tracked toner level to AirPrint / macOS / Windows!
   if (c.toner_level >= 0) {
+    char sup[160];
+    snprintf(sup, sizeof(sup),
+             "index=1;class=supplyThatIsConsumed;type=toner;unit=percent;maxcapacity=100;level=%d;colorantname=black;",
+             c.toner_level);
+    r.str(0x30, "printer-supply", sup);
+    r.str(0x41, "printer-supply-description", "Black Toner (CF248A)");
     r.str(0x42, "marker-names", "Black Toner (CF248A)");
     r.str(0x42, "marker-colors", "#000000");
     r.str(0x44, "marker-types", "toner");
     r.i32(0x21, "marker-high-levels", 100);
     r.i32(0x21, "marker-low-levels", 10);
     r.i32(0x21, "marker-levels", c.toner_level);
+  } else {
+    r.novalue("printer-supply");
+    r.novalue("printer-supply-description");
   }
 
   r.end();
@@ -828,6 +914,15 @@ static void handle_client_connection(int fd) {
   uint8_t *resp_storage = (uint8_t *)malloc(IPP_RESP_BUF_SIZE);
   if (!resp_storage) return;
 
+  char peer_ip[32] = "?";
+  {
+    struct sockaddr_in paddr = {};
+    socklen_t plen = sizeof(paddr);
+    if (getpeername(fd, (struct sockaddr *)&paddr, &plen) == 0) {
+      inet_ntop(AF_INET, &paddr.sin_addr, peer_ip, sizeof(peer_ip));
+    }
+  }
+
   SockReader sr;
   sr.init(fd);
 
@@ -846,6 +941,8 @@ static void handle_client_connection(int fd) {
     bool expect_100 = false;
     int64_t content_length = -1;
     bool client_close = (strcasecmp(proto, "HTTP/1.0") == 0);
+    char host_hdr[96] = "";
+    char ua_hdr[80] = "";
 
     char hline[256];
     while (true) {
@@ -869,6 +966,10 @@ static void handle_client_connection(int fd) {
       } else if (strcasecmp(hline, "Connection") == 0) {
         if (strcasestr(val, "close")) client_close = true;
         else if (strcasestr(val, "keep-alive")) client_close = false;
+      } else if (strcasecmp(hline, "Host") == 0) {
+        strlcpy(host_hdr, val, sizeof(host_hdr));
+      } else if (strcasecmp(hline, "User-Agent") == 0) {
+        strlcpy(ua_hdr, val, sizeof(ua_hdr));
       }
     }
     if (!keep_alive) break;
@@ -894,6 +995,15 @@ static void handle_client_connection(int fd) {
     }
 
     if (strcasecmp(method, "GET") == 0) {
+      if (strcmp(path, "/icon.png") == 0) {
+        String loc = "http://" + current_ip_str() + "/icon.png";
+        char r302[256];
+        int n = snprintf(r302, sizeof(r302),
+                         "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                         loc.c_str());
+        sock_write_all(fd, (const uint8_t *)r302, (size_t)n);
+        break;
+      }
       const char *msg = "HP LaserJet M15a AirPrint IPP Server\n";
       char resp[256];
       int n = snprintf(resp, sizeof(resp),
@@ -921,7 +1031,7 @@ static void handle_client_connection(int fd) {
 
     IppRequest req;
     if (!parse_ipp_request(br, req)) {
-      log_printf(TAG, "Failed parsing IPP request on %s", path);
+      log_printf(TAG, "Failed parsing IPP request on %s from %s (UA=%s)", path, peer_ip, ua_hdr);
       if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
         s_stats.errors++;
         xSemaphoreGive(s_stats_mtx);
@@ -931,16 +1041,36 @@ static void handle_client_connection(int fd) {
 
     IppResp resp;
     resp.init(resp_storage, IPP_RESP_BUF_SIZE);
-    String base_uri = "ipp://" + current_ip_str() + ":" + String(s_port) + "/ipp/print";
+    String ip_str = current_ip_str();
+    String ipp_host = host_hdr[0] ? String(host_hdr) : (ip_str + ":" + String(s_port));
+    String web_host = ip_str;
+    if (host_hdr[0]) {
+      String hh(host_hdr);
+      int colon = hh.indexOf(':');
+      web_host = (colon > 0) ? hh.substring(0, colon) : hh;
+    }
+    String base_uri = "ipp://" + ipp_host + "/ipp/print";
 
     if (req.op_id == 0x000B) {
       // Get-Printer-Attributes
       br.drain();
-      build_get_printer_attributes(resp, req);
+      build_get_printer_attributes(resp, req, base_uri, web_host);
+      static uint32_t s_last_gpa_ms = 0;
+      uint32_t now = millis();
+      if (now - s_last_gpa_ms >= 3000) {
+        s_last_gpa_ms = now;
+        log_printf(TAG, "Get-Printer-Attributes from %s (UA=\"%s\") -> %u B",
+                   peer_ip, ua_hdr[0] ? ua_hdr : "-", (unsigned)resp.len);
+      }
+      if (resp.len >= IPP_RESP_BUF_SIZE - 8) {
+        log_printf(TAG, "WARN: IPP response buffer near limit (%u/%u B)!",
+                   (unsigned)resp.len, (unsigned)IPP_RESP_BUF_SIZE);
+      }
     } else if (req.op_id == 0x0004) {
       // Validate-Job
       br.drain();
-      log_printf(TAG, "Validate-Job fmt=\"%s\" user=\"%s\"", req.doc_format, req.user_name);
+      log_printf(TAG, "Validate-Job from %s fmt=\"%s\" user=\"%s\" (UA=\"%s\")",
+                 peer_ip, req.doc_format, req.user_name, ua_hdr);
       resp.begin(req.ver_maj, req.ver_min, 0x0000, req.req_id);
       resp.end();
     } else if (req.op_id == 0x0005) {
@@ -951,9 +1081,9 @@ static void handle_client_connection(int fd) {
         resp.end();
       } else {
         uint32_t jid = job_create(req.job_name, req.user_name, false);
-        log_printf(TAG, "Create-Job #%u \"%s\" (%s)", jid,
+        log_printf(TAG, "Create-Job #%u from %s \"%s\" (%s, UA=\"%s\")", jid, peer_ip,
                    req.job_name[0] ? req.job_name : "AirPrint Job",
-                   req.user_name[0] ? req.user_name : "AirPrint");
+                   req.user_name[0] ? req.user_name : "AirPrint", ua_hdr);
         resp.begin(req.ver_maj, req.ver_min, 0x0000, req.req_id);
         IppJobRecord copy = {};
         if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -969,6 +1099,26 @@ static void handle_client_connection(int fd) {
         br.drain(16384);
         keep_alive = false;
         resp.begin(req.ver_maj, req.ver_min, 0x0506, req.req_id, "USB printer not connected");
+        resp.end();
+      } else if (req.op_id == 0x0006 && br.done) {
+        // Empty Send-Document (last-document=true close-out)
+        uint32_t jid = req.job_id;
+        log_printf(TAG, "Send-Document #%u (empty close) from %s", jid, peer_ip);
+        IppJobRecord copy = {};
+        if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+          if (IppJobRecord *j = find_job_locked(jid)) {
+            if (j->ipp_state == 3) {
+              j->ipp_state = 9;
+              strlcpy(j->state_str, "completed", sizeof(j->state_str));
+              strlcpy(j->reason, "job-completed-successfully", sizeof(j->reason));
+              j->completed_s = uptime_s();
+            }
+            copy = *j;
+          }
+          xSemaphoreGive(s_stats_mtx);
+        }
+        resp.begin(req.ver_maj, req.ver_min, 0x0000, req.req_id);
+        emit_job_attrs(resp, copy, base_uri);
         resp.end();
       } else {
         uint32_t jid = (req.op_id == 0x0006 && req.job_id > 0) ? req.job_id : 0;
@@ -1089,12 +1239,39 @@ static void handle_client_connection(int fd) {
         }
       }
       resp.end();
-    } else if (req.op_id == 0x0008) {
-      // Cancel-Job
+    } else if (req.op_id == 0x0008 || req.op_id == 0x0027) {
+      // Cancel-Job (0x0008) or Cancel-My-Jobs (0x0027)
       br.drain();
-      bool ok = job_request_cancel(req.job_id);
-      log_printf(TAG, "Cancel-Job #%u -> %s", req.job_id, ok ? "OK" : "not found");
+      uint32_t target_id = req.job_id;
+      if (req.op_id == 0x0027 && target_id == 0) {
+        ProxyStats st_now;
+        ipp_proxy_get_stats(&st_now);
+        target_id = st_now.active_job_id;
+      }
+      bool ok = target_id > 0 ? job_request_cancel(target_id) : (req.op_id == 0x0027);
+      log_printf(TAG, "%s #%u from %s -> %s",
+                 req.op_id == 0x0008 ? "Cancel-Job" : "Cancel-My-Jobs",
+                 target_id, peer_ip, ok ? "OK" : "not found");
       resp.begin(req.ver_maj, req.ver_min, ok ? 0x0000 : 0x0406, req.req_id);
+      resp.end();
+    } else if (req.op_id == 0x003B) {
+      // Close-Job (0x003B — sent by iOS/macOS AirPrint after Create-Job)
+      br.drain();
+      bool found = false;
+      if (s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (IppJobRecord *j = find_job_locked(req.job_id)) {
+          found = true;
+          if (j->ipp_state == 3) {
+            j->ipp_state = 9;
+            strlcpy(j->state_str, "completed", sizeof(j->state_str));
+            strlcpy(j->reason, "job-completed-successfully", sizeof(j->reason));
+            j->completed_s = uptime_s();
+          }
+        }
+        xSemaphoreGive(s_stats_mtx);
+      }
+      log_printf(TAG, "Close-Job #%u from %s -> %s", req.job_id, peer_ip, found ? "OK" : "not found");
+      resp.begin(req.ver_maj, req.ver_min, found ? 0x0000 : 0x0406, req.req_id);
       resp.end();
     } else if (req.op_id == 0x003C) {
       // Identify-Printer -> flash onboard RGB LED!
