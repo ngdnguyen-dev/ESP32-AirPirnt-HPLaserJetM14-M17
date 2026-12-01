@@ -114,6 +114,8 @@ void rgb_led_preview(uint8_t r, uint8_t g, uint8_t b, uint32_t duration_ms) {
   s_prev_b = b;
   s_preview_until_ms = millis() + duration_ms;
   s_force_write = true;
+  uint8_t pbri = s_bri > 0 ? s_bri : 25;
+  write_raw(s_pin, scale_chan(r, pbri), scale_chan(g, pbri), scale_chan(b, pbri));
 }
 
 void rgb_led_loop(bool ap_mode, bool wifi_ok, bool usb_ok, bool printing, bool error_state) {

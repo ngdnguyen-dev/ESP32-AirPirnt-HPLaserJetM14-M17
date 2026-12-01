@@ -95,6 +95,10 @@ export interface ExtraState {
   sys: {
     free_heap: number;
     uptime_s: number;
+    fw_version?: string;
+    build_date?: string;
+    ota_max?: number;
+    ota_part?: string;
   };
 }
 

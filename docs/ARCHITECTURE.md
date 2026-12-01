@@ -168,7 +168,8 @@ Advertises on port `631`:
 | `/api/identify` | `POST` | Trigger bright white Identify flash on the onboard RGB LED |
 | `/api/probe` | `POST` | Re-read IEEE 1284 ID + EP0 USB port status & refresh mDNS |
 | `/api/testprint` | `POST` | Print a crisp low-toner A4 600 dpi `PWG_RASTER` test page directly over `IF 0` |
-| `/api/usbreset` | `POST` | Send USB Printer Class `SOFT_RESET` over EP0 |
+| `/api/usbreset` | `POST` | Full soft printer recovery: EP0 `SOFT_RESET` + `@PJL EOJ` + `@PJL RESET` + live status re-probe (`GET_PORT_STATUS` & `PAGECOUNT`) |
+| `/api/ota` | `POST` | Multipart Web OTA firmware update (`hp_airprint_s3.ino.bin`), verifies ESP32-S3 `0xE9` + `chip_id=0x0009` + `esp_app_desc_t` magic, flashes inactive OTA slot (`app0` ↔ `app1`) & reboots |
 | `/api/logs` | `GET` | Read circular live diagnostic log buffer |
 | `/api/logs/clear` | `POST` | Clear live diagnostic logs |
 | `/api/reboot` | `POST` | Soft-reboot ESP32-S3 |

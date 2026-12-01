@@ -3,6 +3,8 @@
 #include <Arduino.h>
 #include <stdint.h>
 
+#define FW_VERSION "1.2.0"
+
 enum RgbMode : uint8_t {
   RGB_OFF = 0,
   RGB_STATUS = 1,

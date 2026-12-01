@@ -8,6 +8,7 @@
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import { device, refresh, type Job, type Supply } from '../lib/device.svelte';
   import { cancelJob, statusOk, statusText } from '../lib/ipp';
   import { addFile, formatSize, isSupported } from '../lib/files.svelte';
@@ -19,10 +20,41 @@
   const active = $derived(p?.jobs.find((j) => j.id === p.active && (j.state === 'processing' || j.state === 'pending')));
   let input: HTMLInputElement;
   let testing = $state(false);
+  let resetting = $state(false);
   let editingToner = $state(false);
   let tonerPct = $state(100);
   let tonerYield = $state(1000);
   let tonerBusy = $state(false);
+
+  const hasPrinterIssue = $derived(
+    Boolean(
+      p?.connected &&
+        (p.state === 'stopped' ||
+          p.message === 'Printer error' ||
+          p.message === 'Out of paper' ||
+          p.message === 'Stopped' ||
+          p.reasons.some((r) => r.endsWith('-error') || r === 'media-empty')),
+    ),
+  );
+
+  async function softResetPrinter() {
+    resetting = true;
+    try {
+      const r = await fetch('/api/usbreset', { method: 'POST' });
+      const js = await r.json();
+      if (!r.ok || !js.ok) throw new Error(js.message || `HTTP ${r.status}`);
+      if (js.ready) {
+        toast(t('st_usb_reset_ok'), 'ok');
+      } else {
+        toast(t('st_usb_reset_still_err'), 'error', [], 7000);
+      }
+      await refresh();
+    } catch (e) {
+      toast(`${t('st_usb_reset_fail')}: ${(e as Error).message}`, 'error');
+    } finally {
+      resetting = false;
+    }
+  }
 
   function openTonerEditor() {
     editingToner = !editingToner;
@@ -184,14 +216,33 @@
     </div>
   </section>
 
-  {#if p && p.reasons.length}
-    <section class="card card-pad alerts">
-      {#each p.reasons as r}
-        <div class="row">
-          <CircleAlert size={18} class={r.endsWith('-error') ? 'err' : 'warn'} />
-          <span>{reasonText(r)}</span>
+  {#if p && (p.reasons.length || hasPrinterIssue)}
+    <section class="card card-pad alerts" class:alert-err={hasPrinterIssue}>
+      <div class="alert-list">
+        {#if p.reasons.length}
+          {#each p.reasons as r}
+            <div class="row">
+              <CircleAlert size={18} class={r.endsWith('-error') || r === 'media-empty' ? 'err' : 'warn'} />
+              <span>{reasonText(r)}</span>
+            </div>
+          {/each}
+        {:else}
+          <div class="row">
+            <CircleAlert size={18} class="err" />
+            <span>{localizedMsg(p.message)}</span>
+          </div>
+        {/if}
+      </div>
+
+      {#if hasPrinterIssue}
+        <div class="alert-recovery">
+          <button class="btn" onclick={softResetPrinter} disabled={resetting || Boolean(active)}>
+            {#if resetting}<LoaderCircle size={16} class="spin" />{:else}<RotateCcw size={16} />{/if}
+            {resetting ? t('st_usb_resetting') : t('st_usb_reset')}
+          </button>
+          <span class="muted small">{t('pr_soft_reset_hint')}</span>
         </div>
-      {/each}
+      {/if}
     </section>
   {/if}
 
@@ -354,7 +405,23 @@
   }
   .alerts {
     display: grid;
+    gap: 10px;
+  }
+  .alerts.alert-err {
+    border-color: color-mix(in srgb, var(--err) 40%, var(--border));
+    background: color-mix(in srgb, var(--err) 4%, var(--surface));
+  }
+  .alert-list {
+    display: grid;
     gap: 6px;
+  }
+  .alert-recovery {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
   }
   .alerts :global(.warn) {
     color: var(--warn);

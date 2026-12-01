@@ -24,6 +24,9 @@
 static const char *TAG = "MAIN";
 static constexpr int BOOT_BTN_PIN = 0;
 
+// Give Arduino loopTask 16 KB stack (WebServer + OTA + USB probe safety headroom)
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
 static AppConfig g_cfg;
 static bool g_ap_mode = false;
 static volatile bool g_usb_connected_evt = false;
@@ -126,9 +129,9 @@ void setup() {
 
   log_ring_init();
   log_printf(TAG, "==========================================");
-  log_printf(TAG, "HP LaserJet M14-M17 AirPrint Bridge (ESP32-S3)");
-  log_printf(TAG, "Free Heap: %u bytes | PSRAM: %u bytes",
-             ESP.getFreeHeap(), ESP.getPsramSize());
+  log_printf(TAG, "HP LaserJet M14-M17 AirPrint Bridge v%s (ESP32-S3)", FW_VERSION);
+  log_printf(TAG, "Build: %s %s | Free Heap: %u B | PSRAM: %u B",
+             __DATE__, __TIME__, ESP.getFreeHeap(), ESP.getPsramSize());
 
   config_load(&g_cfg);
   rgb_led_init(&g_cfg);

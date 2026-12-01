@@ -177,26 +177,31 @@ bool ipp_probe_printer() {
     return false;
   }
 
-  UsbPrinterInfo uinfo;
-  usb_ipp_get_info(&uinfo);
-
-  PrinterCaps caps;
-  ipp_caps_get(&caps);
-
-  if (uinfo.manufacturer[0]) strlcpy(caps.usb_mfg, uinfo.manufacturer, sizeof(caps.usb_mfg));
-  if (uinfo.product[0]) {
-    strlcpy(caps.usb_mdl, uinfo.product, sizeof(caps.usb_mdl));
-    strlcpy(caps.make_model, uinfo.product, sizeof(caps.make_model));
+  UsbPrinterInfo *uinfo = (UsbPrinterInfo *)malloc(sizeof(UsbPrinterInfo));
+  PrinterCaps *caps = (PrinterCaps *)malloc(sizeof(PrinterCaps));
+  if (!uinfo || !caps) {
+    free(uinfo);
+    free(caps);
+    return false;
   }
-  if (uinfo.ieee1284_id[0]) {
+
+  usb_ipp_get_info(uinfo);
+  ipp_caps_get(caps);
+
+  if (uinfo->manufacturer[0]) strlcpy(caps->usb_mfg, uinfo->manufacturer, sizeof(caps->usb_mfg));
+  if (uinfo->product[0]) {
+    strlcpy(caps->usb_mdl, uinfo->product, sizeof(caps->usb_mdl));
+    strlcpy(caps->make_model, uinfo->product, sizeof(caps->make_model));
+  }
+  if (uinfo->ieee1284_id[0]) {
     char mfg[48] = "", mdl[64] = "", des[96] = "";
-    extract_1284_field(uinfo.ieee1284_id, "MFG", mfg, sizeof(mfg));
-    extract_1284_field(uinfo.ieee1284_id, "MDL", mdl, sizeof(mdl));
-    extract_1284_field(uinfo.ieee1284_id, "DES", des, sizeof(des));
-    if (mfg[0]) strlcpy(caps.usb_mfg, mfg, sizeof(caps.usb_mfg));
-    if (mdl[0]) strlcpy(caps.usb_mdl, mdl, sizeof(caps.usb_mdl));
-    if (des[0]) strlcpy(caps.make_model, des, sizeof(caps.make_model));
-    else if (mdl[0]) strlcpy(caps.make_model, mdl, sizeof(caps.make_model));
+    extract_1284_field(uinfo->ieee1284_id, "MFG", mfg, sizeof(mfg));
+    extract_1284_field(uinfo->ieee1284_id, "MDL", mdl, sizeof(mdl));
+    extract_1284_field(uinfo->ieee1284_id, "DES", des, sizeof(des));
+    if (mfg[0]) strlcpy(caps->usb_mfg, mfg, sizeof(caps->usb_mfg));
+    if (mdl[0]) strlcpy(caps->usb_mdl, mdl, sizeof(caps->usb_mdl));
+    if (des[0]) strlcpy(caps->make_model, des, sizeof(caps->make_model));
+    else if (mdl[0]) strlcpy(caps->make_model, mdl, sizeof(caps->make_model));
   }
 
   // Query live hardware port status over EP0 (no Bulk IN!)
@@ -204,40 +209,95 @@ bool ipp_probe_printer() {
   bool got_ps = usb_ipp_get_port_status(&ps);
   if (got_ps) {
     if (ps & 0x20) {
-      caps.state = 5;
-      strlcpy(caps.state_reasons, "media-empty", sizeof(caps.state_reasons));
+      caps->state = 5;
+      strlcpy(caps->state_reasons, "media-empty", sizeof(caps->state_reasons));
     } else if (!(ps & 0x08)) {
-      caps.state = 5;
-      strlcpy(caps.state_reasons, "other-error", sizeof(caps.state_reasons));
+      caps->state = 5;
+      strlcpy(caps->state_reasons, "other-error", sizeof(caps->state_reasons));
     } else {
-      caps.state = 3;
-      strlcpy(caps.state_reasons, "none", sizeof(caps.state_reasons));
+      caps->state = 3;
+      strlcpy(caps->state_reasons, "none", sizeof(caps->state_reasons));
     }
   } else {
-    caps.state = 3;
-    strlcpy(caps.state_reasons, "none", sizeof(caps.state_reasons));
+    caps->state = 3;
+    strlcpy(caps->state_reasons, "none", sizeof(caps->state_reasons));
   }
 
-  strlcpy(caps.urf, "V1.4,W8,SRGB24,CP1,RS300-600,DM1,PQ4", sizeof(caps.urf));
-  strlcpy(caps.pdl, "image/urf,image/pwg-raster,application/octet-stream", sizeof(caps.pdl));
-  caps.color = false;
-  caps.duplex = false;
-  caps.preferred_dpi = 600;
-  caps.probed = true;
+  strlcpy(caps->urf, "V1.4,W8,SRGB24,CP1,RS300-600,DM1,PQ4", sizeof(caps->urf));
+  strlcpy(caps->pdl, "image/urf,image/pwg-raster,application/octet-stream", sizeof(caps->pdl));
+  caps->color = false;
+  caps->duplex = false;
+  caps->preferred_dpi = 600;
+  caps->probed = true;
+
+  char log_model[96];
+  char log_reasons[128];
+  strlcpy(log_model, caps->make_model, sizeof(log_model));
+  strlcpy(log_reasons, caps->state_reasons, sizeof(log_reasons));
 
   if (xSemaphoreTake(s_caps_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
-    caps.page_count = s_caps.page_count;
-    s_caps = caps;
+    caps->page_count = s_caps.page_count;
+    s_caps = *caps;
     recalc_toner_locked();
     xSemaphoreGive(s_caps_mtx);
   }
+
+  free(uinfo);
+  free(caps);
 
   // Safely read 28-byte hardware lifetime PAGECOUNT (<64B, zero BBLEER)
   ipp_refresh_pagecount();
 
   log_printf(TAG, "Printer ready: \"%s\" (IF0 PWG_RASTER 300/600dpi sgray_8, port=0x%02X, state=%s)",
-             caps.make_model, ps, caps.state_reasons);
+             log_model, ps, log_reasons);
   return true;
+}
+
+bool ipp_soft_reset_printer(SoftResetResult *out) {
+  SoftResetResult res = {};
+  if (!usb_ipp_has_ipp_channels()) {
+    log_printf(TAG, "Soft reset skipped: USB printer not connected");
+    if (out) *out = res;
+    return false;
+  }
+
+  res.connected = true;
+  log_printf(TAG, "Running soft recovery: USB SOFT_RESET + @PJL EOJ + @PJL RESET...");
+
+  // 1) USB Printer Class EP0 SOFT_RESET (clears USB printer buffers & soft fault latch)
+  res.usb_reset_ok = usb_ipp_soft_reset();
+  vTaskDelay(pdMS_TO_TICKS(80));
+
+  // 2) Send @PJL EOJ + @PJL RESET over IF 0 Bulk OUT (1-way, zero Bulk IN)
+  int ch = usb_ipp_acquire(3000);
+  if (ch >= 0) {
+    static const char PJL_RESET_SEQ[] = "\x1b%-12345X@PJL EOJ\r\n@PJL RESET\r\n\x1b%-12345X";
+    const size_t seq_len = sizeof(PJL_RESET_SEQ) - 1;
+    int w = usb_ipp_write(ch, (const uint8_t *)PJL_RESET_SEQ, seq_len, 3000);
+    res.pjl_reset_ok = (w == (int)seq_len);
+    usb_ipp_release(ch);
+  }
+
+  // 3) Let printer settle and re-probe live port status + hardware pagecount
+  vTaskDelay(pdMS_TO_TICKS(250));
+  ipp_probe_printer();
+
+  uint8_t ps = 0x18;
+  bool got_ps = usb_ipp_get_port_status(&ps);
+  res.port_status = got_ps ? ps : 0x00;
+  res.ready = usb_ipp_has_ipp_channels() && got_ps && ((ps & 0x20) == 0) && ((ps & 0x08) != 0);
+
+  if (s_caps_mtx && xSemaphoreTake(s_caps_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+    strlcpy(res.state_reasons, s_caps.state_reasons, sizeof(res.state_reasons));
+    xSemaphoreGive(s_caps_mtx);
+  }
+
+  log_printf(TAG, "Soft recovery done: usb=%d pjl=%d port=0x%02X ready=%d reasons=%s",
+             res.usb_reset_ok ? 1 : 0, res.pjl_reset_ok ? 1 : 0,
+             res.port_status, res.ready ? 1 : 0, res.state_reasons);
+
+  if (out) *out = res;
+  return res.usb_reset_ok || res.pjl_reset_ok;
 }
 
 // Low-toner crisp A4 600 dpi PWG_RASTER test page sent 1-way over USB IF 0!

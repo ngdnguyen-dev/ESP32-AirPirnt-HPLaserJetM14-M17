@@ -41,5 +41,17 @@ int32_t ipp_refresh_pagecount();
 // Read USB descriptors, EP0 port status, and safe 28-byte PAGECOUNT.
 bool ipp_probe_printer();
 
+struct SoftResetResult {
+  bool connected;
+  bool usb_reset_ok;
+  bool pjl_reset_ok;
+  bool ready;
+  uint8_t port_status;
+  char state_reasons[128];
+};
+
+// Full USB + PJL soft recovery: EP0 SOFT_RESET + @PJL EOJ + @PJL RESET + re-probe status.
+bool ipp_soft_reset_printer(SoftResetResult *out);
+
 // Stream a crisp low-toner A4 600 dpi PWG_RASTER test page on IF 0.
 bool ipp_send_test_page(String &err_msg);

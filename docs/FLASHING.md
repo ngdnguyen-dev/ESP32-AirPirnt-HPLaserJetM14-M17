@@ -43,9 +43,36 @@ cd firmware\hp_airprint_s3
 .\flash.ps1 -Port COM9
 ```
 
+To export a `.ino.bin` file for **Web OTA** updates (no USB cable needed):
+```powershell
+cd firmware\hp_airprint_s3
+.\flash.ps1 -ExportBin
+# Output: firmware\hp_airprint_s3\build\hp_airprint_s3.ino.bin
+```
+
 ---
 
-## Option 2: Flash with Arduino IDE 2.x
+## Option 2: Update Over Wi-Fi via Web OTA (After Initial Flash)
+
+Because the `min_spiffs` partition scheme reserves **two 1.9 MB OTA slots (`app0` & `app1`)**, all future firmware updates can be done wirelessly right from your browser — without unplugging the ESP32-S3 from the printer!
+
+1. Export the compiled application binary (`hp_airprint_s3.ino.bin`):
+   - **`arduino-cli`:**
+     ```bash
+     arduino-cli compile \
+       --fqbn "esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs" \
+       --output-dir firmware/hp_airprint_s3/build \
+       firmware/hp_airprint_s3
+     ```
+   - **Windows PowerShell:** `.\flash.ps1 -ExportBin`
+   - **Arduino IDE 2.x:** **Sketch → Export Compiled Binary** (`Ctrl+Alt+S`)
+2. Open the Web UI (`http://hp-airprint.local/` or the ESP32-S3 IP) → **Settings** → **Firmware Update (Web OTA)**.
+3. Select **`hp_airprint_s3.ino.bin`** *(do NOT upload `merged.bin` or `bootloader.bin` — the firmware checks the ESP32-S3 app header and safely rejects invalid files)*.
+4. Click **Upload & Update**. The ESP32-S3 flashes the inactive OTA partition (`app0` ↔ `app1`), preserves all NVS settings (Wi-Fi, printer name, RGB LED colors, toner calibration), reboots automatically, and reloads the page.
+
+---
+
+## Option 3: Flash with Arduino IDE 2.x
 
 1. Install **esp32 by Espressif Systems** (`3.x`) from **Boards Manager**.
 2. Open `firmware/hp_airprint_s3/hp_airprint_s3.ino`.
@@ -62,7 +89,7 @@ cd firmware\hp_airprint_s3
 
 ---
 
-## Option 3: Modifying & Rebuilding the Svelte 5 Web UI
+## Option 4: Modifying & Rebuilding the Svelte 5 Web UI
 
 If you edit anything under `web/src/`:
 

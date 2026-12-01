@@ -1,7 +1,8 @@
 param(
   [string]$Port = "",
   [string]$Cli = "",
-  [switch]$UploadOnly
+  [switch]$UploadOnly,
+  [switch]$ExportBin
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +21,20 @@ if (-not $Cli) {
 if (-not $Cli -or -not (Test-Path $Cli)) {
   Write-Host "arduino-cli not found in PATH. Install arduino-cli or pass -Cli <path-to-arduino-cli.exe>" -ForegroundColor Red
   exit 1
+}
+
+if ($ExportBin) {
+  $outDir = Join-Path $dir "build"
+  Write-Host "Compiling & exporting OTA binary to $outDir..." -ForegroundColor Cyan
+  & $Cli compile --fqbn $fqbn --output-dir "$outDir" "$dir"
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  $binPath = Join-Path $outDir "hp_airprint_s3.ino.bin"
+  if (Test-Path $binPath) {
+    $sizeKb = [math]::Round((Get-Item $binPath).Length / 1024, 1)
+    Write-Host "OTA binary ready: $binPath ($sizeKb KB)" -ForegroundColor Green
+    Write-Host "Upload this .ino.bin file in Web UI -> Settings -> Firmware Update (OTA)." -ForegroundColor Cyan
+  }
+  if (-not $Port) { exit 0 }
 }
 
 if (-not $Port) {

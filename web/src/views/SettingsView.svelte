@@ -12,6 +12,9 @@
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import Zap from '@lucide/svelte/icons/zap';
   import Languages from '@lucide/svelte/icons/languages';
+  import CloudUpload from '@lucide/svelte/icons/cloud-upload';
+  import CircleCheck from '@lucide/svelte/icons/circle-check';
+  import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import { device, refresh } from '../lib/device.svelte';
   import { formatSize } from '../lib/files.svelte';
   import { toast } from '../lib/ui.svelte';
@@ -58,6 +61,24 @@
   let logs = $state('');
   let logsEl: HTMLPreElement;
   let autoLog = $state(true);
+  let resetting = $state(false);
+
+  // Web OTA firmware update state
+  type OtaPhase = 'idle' | 'uploading' | 'verifying' | 'rebooting' | 'done' | 'error';
+  let otaFile = $state<File | null>(null);
+  let otaInput: HTMLInputElement;
+  let otaPhase = $state<OtaPhase>('idle');
+  let otaPct = $state(0);
+  let otaLoaded = $state(0);
+  let otaTotal = $state(0);
+  let otaMsg = $state('');
+  let otaPollTimer: ReturnType<typeof setInterval> | undefined;
+  let otaBootTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const otaBusy = $derived(otaPhase === 'uploading' || otaPhase === 'verifying' || otaPhase === 'rebooting');
+  const otaMergedWarn = $derived(
+    Boolean(otaFile && /(merged|bootloader|partition)/i.test(otaFile.name)),
+  );
 
   const ex = $derived(device.extra);
 
@@ -200,6 +221,128 @@
     }
   }
 
+  async function softResetPrinter() {
+    resetting = true;
+    try {
+      const r = await fetch('/api/usbreset', { method: 'POST' });
+      const js = await r.json();
+      if (!r.ok || !js.ok) throw new Error(js.message || `HTTP ${r.status}`);
+      if (js.ready) {
+        toast(t('st_usb_reset_ok'), 'ok');
+      } else {
+        toast(t('st_usb_reset_still_err'), 'error', [], 7000);
+      }
+      setTimeout(refresh, 400);
+      setTimeout(loadLogs, 500);
+    } catch (e) {
+      toast(`${t('st_usb_reset_fail')}: ${(e as Error).message}`, 'error');
+    } finally {
+      resetting = false;
+    }
+  }
+
+  function onOtaPick(e: Event) {
+    const f = (e.target as HTMLInputElement).files?.[0] ?? null;
+    otaMsg = '';
+    if (otaPhase === 'error' || otaPhase === 'done') otaPhase = 'idle';
+    if (!f) {
+      otaFile = null;
+      return;
+    }
+    if (!f.name.toLowerCase().endsWith('.bin')) {
+      toast(t('ota_err_ext'), 'error');
+      (e.target as HTMLInputElement).value = '';
+      otaFile = null;
+      return;
+    }
+    const maxSz = ex?.sys.ota_max ?? 0;
+    if (maxSz > 0 && f.size > maxSz) {
+      toast(t('ota_err_size', { size: formatSize(f.size), max: formatSize(maxSz) }), 'error');
+      (e.target as HTMLInputElement).value = '';
+      otaFile = null;
+      return;
+    }
+    otaFile = f;
+  }
+
+  function waitForOtaReconnect() {
+    clearTimeout(otaBootTimer);
+    clearInterval(otaPollTimer);
+    otaBootTimer = setTimeout(() => {
+      otaPollTimer = setInterval(async () => {
+        try {
+          const r = await fetch('/api/state', { cache: 'no-store' });
+          if (r.ok) {
+            clearInterval(otaPollTimer);
+            otaPollTimer = undefined;
+            otaPhase = 'done';
+            toast(t('ota_done_reload'), 'ok');
+            setTimeout(() => location.reload(), 900);
+          }
+        } catch {
+          /* still rebooting */
+        }
+      }, 1500);
+    }, 3000);
+  }
+
+  function startOta() {
+    if (!otaFile || otaBusy) return;
+    if (device.printer?.active) {
+      toast(t('ota_err_busy'), 'error');
+      return;
+    }
+    if (!confirm(t('ota_confirm', { name: otaFile.name, size: formatSize(otaFile.size) }))) {
+      return;
+    }
+
+    otaPhase = 'uploading';
+    otaPct = 0;
+    otaLoaded = 0;
+    otaTotal = otaFile.size;
+    otaMsg = '';
+
+    const form = new FormData();
+    form.append('firmware', otaFile, otaFile.name);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/ota');
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        otaLoaded = ev.loaded;
+        otaTotal = ev.total;
+        otaPct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+        if (ev.loaded >= ev.total) otaPhase = 'verifying';
+      }
+    };
+    xhr.onload = () => {
+      let js: { ok?: boolean; message?: string } = {};
+      try {
+        js = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        /* non-json */
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && js.ok) {
+        otaPhase = 'rebooting';
+        otaPct = 100;
+        otaMsg = '';
+        toast(t('ota_rebooting'), 'ok', [], 10000);
+        waitForOtaReconnect();
+      } else {
+        otaPhase = 'error';
+        otaMsg = js.message || `HTTP ${xhr.status}`;
+        toast(`${t('ota_failed')}: ${otaMsg}`, 'error', [], 7000);
+        setTimeout(loadLogs, 300);
+      }
+    };
+    xhr.onerror = () => {
+      otaPhase = 'error';
+      otaMsg = t('ota_net_err');
+      toast(`${t('ota_failed')}: ${otaMsg}`, 'error', [], 7000);
+    };
+    xhr.send(form);
+  }
+
   async function loadLogs() {
     try {
       const r = await fetch('/api/logs', { cache: 'no-store' });
@@ -220,11 +363,13 @@
   onMount(() => {
     loadLogs();
     const id = setInterval(() => {
-      if (autoLog) loadLogs();
+      if (autoLog && !otaBusy) loadLogs();
     }, 2500);
     return () => {
       clearInterval(id);
       clearTimeout(rgbTimer);
+      clearTimeout(otaBootTimer);
+      clearInterval(otaPollTimer);
     };
   });
 </script>
@@ -324,6 +469,9 @@
         <div><dt>UUID</dt><dd class="wrap-all">{ex.ipp.uuid || '—'}</dd></div>
         <div><dt>{t('st_traffic')}</dt><dd>{t('st_traffic_fmt', { jobs: ex.proxy.print_requests, bytes: formatSize(ex.proxy.bytes_sent), req: ex.proxy.total_requests, err: ex.proxy.errors })}</dd></div>
         <div><dt>{t('st_sys')}</dt><dd>{t('st_sys_fmt', { ram: Math.round(ex.sys.free_heap / 1024), m: Math.floor(ex.sys.uptime_s / 60), s: ex.sys.uptime_s % 60 })}</dd></div>
+        {#if ex.sys.fw_version}
+          <div><dt>Firmware</dt><dd>v{ex.sys.fw_version}{ex.sys.ota_part ? ` (${ex.sys.ota_part})` : ''}{ex.sys.build_date ? ` · ${ex.sys.build_date}` : ''}</dd></div>
+        {/if}
       </dl>
       {#if ex.usb.ieee1284}
         <p class="muted small wrap-all" style="margin-top:10px"><b>IEEE 1284:</b> {ex.usb.ieee1284}</p>
@@ -336,8 +484,9 @@
       <button class="btn" onclick={() => postAction('/api/probe', t('st_reprobe_ok'), t('st_reprobe_fail'))}>
         <RefreshCw size={16} /> {t('st_reprobe')}
       </button>
-      <button class="btn" onclick={() => postAction('/api/usbreset', t('st_usb_reset_ok'), t('st_usb_reset_fail'))}>
-        <RotateCcw size={16} /> {t('st_usb_reset')}
+      <button class="btn" onclick={softResetPrinter} disabled={resetting || !ex?.usb.connected}>
+        {#if resetting}<LoaderCircle size={16} class="spin" />{:else}<RotateCcw size={16} />{/if}
+        {resetting ? t('st_usb_resetting') : t('st_usb_reset')}
       </button>
       <button class="btn danger" onclick={() => postAction('/api/reboot', t('st_rebooting'), t('st_reboot'))}>
         <Power size={16} /> {t('st_reboot')}
@@ -523,6 +672,93 @@
 
   <section class="card card-pad full">
     <div class="row wrap head">
+      <h2 class="grow"><CloudUpload size={18} /> {t('ota_title')}</h2>
+      {#if ex?.sys.fw_version}
+        <span class="badge">v{ex.sys.fw_version}{ex.sys.ota_part ? ` · ${ex.sys.ota_part}` : ''}</span>
+      {/if}
+    </div>
+    <p class="muted small" style="margin-bottom:12px">{t('ota_desc')}</p>
+
+    {#if ex?.sys.fw_version}
+      <div class="ota-meta small muted">
+        <span>{t('ota_current')}: <b>v{ex.sys.fw_version}</b>{#if ex.sys.build_date} ({ex.sys.build_date}){/if}</span>
+        {#if ex.sys.ota_part}<span>{t('ota_partition')}: <code>{ex.sys.ota_part}</code></span>{/if}
+        {#if ex.sys.ota_max}<span>{t('ota_max_size')}: <b>{formatSize(ex.sys.ota_max)}</b></span>{/if}
+      </div>
+    {/if}
+
+    <div class="ota-row">
+      <input
+        bind:this={otaInput}
+        type="file"
+        accept=".bin,application/octet-stream"
+        hidden
+        disabled={otaBusy}
+        onchange={onOtaPick}
+      />
+      <button type="button" class="btn" onclick={() => otaInput.click()} disabled={otaBusy}>
+        <CloudUpload size={16} /> {t('ota_pick_file')}
+      </button>
+      <div class="ota-file grow ellipsis">
+        {#if otaFile}
+          <b>{otaFile.name}</b>
+          <span class="muted small"> · {formatSize(otaFile.size)}</span>
+        {:else}
+          <span class="muted small">{t('ota_no_file')}</span>
+        {/if}
+      </div>
+      <button
+        type="button"
+        class="btn primary"
+        onclick={startOta}
+        disabled={!otaFile || otaBusy || Boolean(device.printer?.active)}
+      >
+        {#if otaBusy}<LoaderCircle size={16} class="spin" />{:else}<CloudUpload size={16} />{/if}
+        {t('ota_flash_btn')}
+      </button>
+    </div>
+
+    {#if otaMergedWarn}
+      <p class="banner warn row" style="margin-top:10px;margin-bottom:0">
+        <TriangleAlert size={16} /> <span>{t('ota_warn_merged')}</span>
+      </p>
+    {/if}
+
+    {#if otaPhase !== 'idle'}
+      <div class="ota-status">
+        <div class="row small">
+          {#if otaPhase === 'done'}
+            <CircleCheck size={16} style="color:var(--ok)" />
+            <span class="grow"><b>{t('ota_done_reload')}</b></span>
+          {:else if otaPhase === 'error'}
+            <TriangleAlert size={16} style="color:var(--err)" />
+            <span class="grow err"><b>{t('ota_failed')}:</b> {otaMsg}</span>
+          {:else}
+            <LoaderCircle size={16} class="spin" />
+            <span class="grow">
+              {#if otaPhase === 'uploading'}
+                {t('ota_uploading', { pct: otaPct })} ({formatSize(otaLoaded)} / {formatSize(otaTotal)})
+              {:else if otaPhase === 'verifying'}
+                {t('ota_verifying')}
+              {:else}
+                {t('ota_rebooting')}
+              {/if}
+            </span>
+          {/if}
+        </div>
+        {#if otaPhase === 'uploading' || otaPhase === 'verifying' || otaPhase === 'rebooting' || otaPhase === 'done'}
+          <div class="bar" style="margin-top:8px">
+            <div style:width="{otaPct}%"></div>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <p class="muted small" style="margin-top:10px">{t('ota_hint')}</p>
+  </section>
+
+  <section class="card card-pad full">
+    <div class="row wrap head">
       <h2 class="grow"><Terminal size={18} /> {t('st_logs_title')}</h2>
       <label class="row small muted" style="cursor:pointer">
         <input type="checkbox" bind:checked={autoLog} /> {t('st_auto_refresh')}
@@ -702,6 +938,42 @@
   }
   .wrap-all {
     word-break: break-word;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .ota-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    margin-bottom: 12px;
+  }
+  .ota-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px dashed var(--border);
+    background: var(--surface-2);
+  }
+  .ota-file {
+    min-width: 180px;
+  }
+  .ota-status {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
   }
   code {
     font-size: 0.85em;

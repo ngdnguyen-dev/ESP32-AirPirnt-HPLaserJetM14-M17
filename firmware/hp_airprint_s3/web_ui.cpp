@@ -10,6 +10,8 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 
 static const char *TAG = "WEB";
 
@@ -20,6 +22,15 @@ static bool s_ap_mode = false;
 static bool s_dns_running = false;
 static bool s_reboot_pending = false;
 static uint32_t s_reboot_at = 0;
+
+// Web OTA upload session state
+static bool s_ota_active = false;
+static bool s_ota_started = false;
+static bool s_ota_ok = false;
+static size_t s_ota_written = 0;
+static uint32_t s_ota_last_led = 0;
+static bool s_ota_led_phase = false;
+static String s_ota_err;
 
 static String json_escape(const char *s) {
   String out;
@@ -236,9 +247,14 @@ static void handle_state() {
   j += "\"base_page\":" + String((unsigned long)(s_cfg ? s_cfg->toner_base_page : 0xFFFFFFFFu));
   j += "},";
 
+  const esp_partition_t *run_part = esp_ota_get_running_partition();
   j += "\"sys\":{";
   j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
-  j += "\"uptime_s\":" + String(millis() / 1000UL);
+  j += "\"uptime_s\":" + String(millis() / 1000UL) + ",";
+  j += "\"fw_version\":\"" + String(FW_VERSION) + "\",";
+  j += "\"build_date\":\"" + String(__DATE__ " " __TIME__) + "\",";
+  j += "\"ota_max\":" + String((unsigned long)ESP.getFreeSketchSpace()) + ",";
+  j += "\"ota_part\":\"" + json_escape(run_part ? run_part->label : "app0") + "\"";
   j += "}";
   j += "}";
 
@@ -316,10 +332,158 @@ static void handle_testprint() {
 }
 
 static void handle_usbreset() {
-  bool ok = usb_ipp_soft_reset();
-  String resp = String("{\"ok\":") + (ok ? "true" : "false") +
-                ",\"message\":\"" + (ok ? "USB Soft Reset sent." : "USB Soft Reset failed (printer not connected).") + "\"}";
+  SoftResetResult res = {};
+  bool ok = ipp_soft_reset_printer(&res);
+  if (ok && s_cfg && !s_ap_mode) {
+    airprint_mdns_update(s_cfg->hostname, s_cfg->printer_name);
+  }
+  const char *msg = "Soft reset failed (printer not connected).";
+  if (ok) {
+    msg = res.ready
+            ? "Soft reset complete (USB SOFT_RESET + PJL EOJ/RESET). Printer is Ready."
+            : "Soft reset sent, but printer still reports an error (check paper / cover / jam).";
+  }
+  String resp = "{";
+  resp += "\"ok\":" + String(ok ? "true" : "false") + ",";
+  resp += "\"usb_reset\":" + String(res.usb_reset_ok ? "true" : "false") + ",";
+  resp += "\"pjl_reset\":" + String(res.pjl_reset_ok ? "true" : "false") + ",";
+  resp += "\"ready\":" + String(res.ready ? "true" : "false") + ",";
+  resp += "\"port_status\":" + String((unsigned)res.port_status) + ",";
+  resp += "\"state_reasons\":\"" + json_escape(res.state_reasons) + "\",";
+  resp += "\"message\":\"" + json_escape(msg) + "\"";
+  resp += "}";
   s_srv.send(200, "application/json", resp);
+}
+
+static void handle_ota_upload() {
+  HTTPUpload &up = s_srv.upload();
+
+  if (up.status == UPLOAD_FILE_START) {
+    s_ota_active = true;
+    s_ota_started = false;
+    s_ota_ok = false;
+    s_ota_written = 0;
+    s_ota_err = "";
+    s_ota_last_led = 0;
+    s_ota_led_phase = false;
+
+    ProxyStats p;
+    ipp_proxy_get_stats(&p);
+    if (p.active_job_id != 0) {
+      s_ota_err = "Printer is busy with an active print job";
+      s_ota_active = false;
+      log_printf(TAG, "OTA rejected: active print job #%u", (unsigned)p.active_job_id);
+      return;
+    }
+
+    log_printf(TAG, "OTA upload started: %s", up.filename.c_str());
+    rgb_led_preview(0, 140, 255, 30000);
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!s_ota_active || s_ota_err.length() > 0 || up.currentSize == 0) return;
+
+    if (!s_ota_started) {
+      // Validate ESP32-S3 application image header before touching flash
+      if (up.buf[0] != 0xE9) {
+        s_ota_err = "Invalid firmware file (missing 0xE9 ESP32 header)";
+        s_ota_active = false;
+        log_printf(TAG, "OTA rejected: bad magic 0x%02X", up.buf[0]);
+        rgb_led_preview(255, 20, 0, 2500);
+        return;
+      }
+      if (up.currentSize >= 14) {
+        uint16_t chip_id = (uint16_t)up.buf[12] | ((uint16_t)up.buf[13] << 8);
+        if (chip_id != 0x0009) { // ESP_CHIP_ID_ESP32S3
+          s_ota_err = "Wrong chip firmware (expected ESP32-S3 .ino.bin)";
+          s_ota_active = false;
+          log_printf(TAG, "OTA rejected: wrong chip_id=0x%04X (expected 0x0009)", chip_id);
+          rgb_led_preview(255, 20, 0, 2500);
+          return;
+        }
+      }
+      if (up.currentSize >= 36) {
+        // ESP-IDF esp_app_desc_t.magic_word (0xABCD5432 LE) sits at offset 32 in app .bin, NOT in bootloader/merged.bin
+        uint32_t app_magic = (uint32_t)up.buf[32] | ((uint32_t)up.buf[33] << 8) |
+                             ((uint32_t)up.buf[34] << 16) | ((uint32_t)up.buf[35] << 24);
+        if (app_magic != 0xABCD5432u) {
+          s_ota_err = "Not an app binary (upload hp_airprint_s3.ino.bin, not merged.bin)";
+          s_ota_active = false;
+          log_printf(TAG, "OTA rejected: missing ESP app descriptor (got 0x%08lX)", (unsigned long)app_magic);
+          rgb_led_preview(255, 20, 0, 2500);
+          return;
+        }
+      }
+
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+        s_ota_err = String("Update.begin failed: ") + Update.errorString();
+        s_ota_active = false;
+        log_printf(TAG, "OTA %s", s_ota_err.c_str());
+        rgb_led_preview(255, 20, 0, 2500);
+        return;
+      }
+      s_ota_started = true;
+    }
+
+    size_t written = Update.write(up.buf, up.currentSize);
+    if (written != up.currentSize) {
+      s_ota_err = String("Flash write error: ") + Update.errorString();
+      Update.abort();
+      s_ota_active = false;
+      log_printf(TAG, "OTA %s (at %u B)", s_ota_err.c_str(), (unsigned)s_ota_written);
+      rgb_led_preview(255, 20, 0, 2500);
+      return;
+    }
+    s_ota_written += written;
+
+    uint32_t now = millis();
+    if (now - s_ota_last_led >= 160) {
+      s_ota_last_led = now;
+      s_ota_led_phase = !s_ota_led_phase;
+      if (s_ota_led_phase) rgb_led_preview(0, 190, 255, 5000);
+      else rgb_led_preview(0, 40, 120, 5000);
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (s_ota_active && s_ota_started && s_ota_err.length() == 0) {
+      if (s_ota_written < 65536) {
+        Update.abort();
+        s_ota_err = "Firmware file is too small";
+        log_printf(TAG, "OTA rejected: only %u B received", (unsigned)s_ota_written);
+        rgb_led_preview(255, 20, 0, 2500);
+      } else if (Update.end(true)) {
+        s_ota_ok = true;
+        log_printf(TAG, "OTA SUCCESS! Flashed %u bytes -> rebooting into new partition...",
+                   (unsigned)s_ota_written);
+        rgb_led_preview(0, 255, 80, 4000);
+      } else {
+        s_ota_err = String("Update.end failed: ") + Update.errorString();
+        log_printf(TAG, "OTA %s", s_ota_err.c_str());
+        rgb_led_preview(255, 20, 0, 2500);
+      }
+    } else if (!s_ota_started && s_ota_err.length() == 0) {
+      s_ota_err = "No firmware data received";
+    }
+    s_ota_active = false;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (s_ota_started) Update.abort();
+    s_ota_err = "Upload aborted";
+    s_ota_active = false;
+    log_printf(TAG, "OTA upload aborted at %u B", (unsigned)s_ota_written);
+    rgb_led_preview(255, 20, 0, 2500);
+  }
+}
+
+static void handle_ota_done() {
+  s_srv.sendHeader("Connection", "close");
+  if (s_ota_ok) {
+    String resp = "{\"ok\":true,\"bytes\":" + String((unsigned long)s_ota_written) +
+                  ",\"message\":\"Firmware updated! Rebooting ESP32-S3...\"}";
+    s_srv.send(200, "application/json", resp);
+    s_reboot_pending = true;
+    s_reboot_at = millis() + 1500;
+  } else {
+    String err = s_ota_err.length() ? s_ota_err : "No firmware file uploaded";
+    String resp = "{\"ok\":false,\"message\":\"" + json_escape(err.c_str()) + "\"}";
+    s_srv.send(400, "application/json", resp);
+  }
 }
 
 static bool parse_hex24(const String &raw, uint32_t &out) {
@@ -504,6 +668,7 @@ void web_ui_init(AppConfig *cfg, bool ap_mode) {
   s_srv.on("/api/probe", HTTP_POST, handle_probe);
   s_srv.on("/api/testprint", HTTP_POST, handle_testprint);
   s_srv.on("/api/usbreset", HTTP_POST, handle_usbreset);
+  s_srv.on("/api/ota", HTTP_POST, handle_ota_done, handle_ota_upload);
   s_srv.on("/api/reboot", HTTP_POST, handle_reboot);
   s_srv.on("/api/logs", HTTP_GET, handle_logs);
   s_srv.on("/api/logs/clear", HTTP_POST, handle_logs_clear);
