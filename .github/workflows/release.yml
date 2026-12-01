@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FQBN: esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs
+  FQBN: esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs,PSRAM=opi
   ESP32_CORE_VERSION: 3.1.3
 
 jobs:

@@ -28,12 +28,12 @@ Replace `COM9` (Windows) or `/dev/ttyUSB0` (Linux/macOS) with your ESP32-S3 UART
 
 ```bash
 arduino-cli compile \
-  --fqbn "esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs" \
+  --fqbn "esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs,PSRAM=opi" \
   firmware/hp_airprint_s3
 
 arduino-cli upload \
   -p COM9 \
-  --fqbn "esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs" \
+  --fqbn "esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs,PSRAM=opi" \
   firmware/hp_airprint_s3
 ```
 
@@ -67,7 +67,7 @@ Because the `min_spiffs` partition scheme reserves **two 1.9 MB OTA slots (`app0
    - **Or build locally with `arduino-cli`:**
      ```bash
      arduino-cli compile \
-       --fqbn "esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs" \
+       --fqbn "esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs,PSRAM=opi" \
        --output-dir firmware/hp_airprint_s3/build \
        firmware/hp_airprint_s3
      ```
@@ -88,7 +88,8 @@ Because the `min_spiffs` partition scheme reserves **two 1.9 MB OTA slots (`app0
 2. Open `firmware/hp_airprint_s3/hp_airprint_s3.ino`.
 3. Configure **Tools**:
    - **Board:** `ESP32S3 Dev Module`
-   - **Partition Scheme:** `Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)` *(required! Firmware + full offline Svelte + `pdf.js` Web UI is ~1.65 MB)*
+   - **PSRAM:** `OPI PSRAM` *(unlocks 8 MB PSRAM on N16R8/N8R8; safely auto-ignored on non-PSRAM boards)*
+   - **Partition Scheme:** `Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)` *(required! Firmware + full offline Svelte + `pdf.js` Web UI is ~1.86 MB)*
    - **USB Mode:** `Hardware CDC and JTAG` (`default`)
    - **USB CDC On Boot:** `Disabled` (`default` — keeps USB OTG free for USB Host mode!)
    - **Upload Speed:** `921600`

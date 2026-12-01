@@ -2,6 +2,7 @@
 #include "usb_ipp.h"
 #include "log_ring.h"
 
+#include <Arduino.h>
 #include <string.h>
 #include <stdlib.h>
 #include <freertos/FreeRTOS.h>
@@ -833,7 +834,10 @@ RasterConvertResult raster_stream_to_usb(
     void *progress_ctx) {
   RasterConvertResult res = {};
 
-  uint8_t *in_buf = (uint8_t *)malloc(4096);
+  // Use 64 KB PSRAM RX buffer on N16R8/N8R8 boards for faster iPhone 600-DPI bursts
+  bool use_psram = psramFound() && ESP.getFreePsram() >= 131072u;
+  size_t in_cap = use_psram ? 65536u : 4096u;
+  uint8_t *in_buf = (uint8_t *)(use_psram ? ps_malloc(in_cap) : malloc(in_cap));
   uint8_t *out_buf = (uint8_t *)malloc(8192);
   uint8_t *hdr_a = (uint8_t *)malloc(1796);
   uint8_t *hdr_b = nullptr;
@@ -844,7 +848,7 @@ RasterConvertResult raster_stream_to_usb(
     return res;
   }
 
-  StreamReader rd = { read_fn, read_ctx, in_buf, 4096, 0, 0, 0, false, false };
+  StreamReader rd = { read_fn, read_ctx, in_buf, in_cap, 0, 0, 0, false, false };
   UsbBufWriter wr = { usb_ch, out_buf, 8192, 0, 0, false };
 
   uint8_t magic[4] = {};

@@ -252,6 +252,8 @@ static void handle_state() {
   const esp_partition_t *run_part = esp_ota_get_running_partition();
   j += "\"sys\":{";
   j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
+  j += "\"psram_total\":" + String(ESP.getPsramSize()) + ",";
+  j += "\"psram_free\":" + String(ESP.getFreePsram()) + ",";
   j += "\"uptime_s\":" + String(millis() / 1000UL) + ",";
   j += "\"fw_version\":\"" + String(FW_VERSION) + "\",";
   j += "\"build_date\":\"" + String(__DATE__ " " __TIME__) + "\",";
