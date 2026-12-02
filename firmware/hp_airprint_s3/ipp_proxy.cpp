@@ -27,11 +27,12 @@ static const char *TAG = "AIRPRINT";
 // streaming Print-Job/Send-Document sockets to a dedicated print worker task.
 static constexpr int MAX_CLIENTS = 8;
 static constexpr int MAX_PRINT_WORKERS = 2;
-static constexpr size_t IPP_RESP_BUF_SIZE = 12288;
+static constexpr size_t IPP_RESP_BUF_SIZE = 16384;
 static constexpr size_t PRINT_RESP_BUF_SIZE = 1024;
 static constexpr size_t SRV_STACK_SIZE = 8192;
 static constexpr size_t PRINT_STACK_SIZE = 8192;
-static constexpr uint32_t CLIENT_IDLE_TIMEOUT_MS = 8000;
+static constexpr uint32_t CLIENT_IDLE_TIMEOUT_MS = 3000;
+static constexpr uint32_t PENDING_JOB_TIMEOUT_S = 60;
 
 // Internal richer job record
 struct IppJobRecord {
@@ -44,6 +45,7 @@ struct IppJobRecord {
   uint32_t bytes;
   uint32_t pages;
   uint32_t created_s;
+  uint32_t processing_s;
   uint32_t completed_s;
   volatile bool cancel_req;
 };
@@ -84,6 +86,7 @@ static uint32_t job_create(const char *name, const char *user, bool start_proces
     strlcpy(j.user, (user && user[0]) ? user : "AirPrint", sizeof(j.user));
     j.created_s = uptime_s();
     if (start_processing) {
+      j.processing_s = j.created_s;
       strlcpy(j.state_str, "processing", sizeof(j.state_str));
       j.ipp_state = 5;
       strlcpy(j.reason, "job-printing", sizeof(j.reason));
@@ -111,9 +114,31 @@ static void job_set_processing(uint32_t id) {
     strlcpy(j->state_str, "processing", sizeof(j->state_str));
     j->ipp_state = 5;
     strlcpy(j->reason, "job-printing", sizeof(j->reason));
+    if (j->processing_s == 0) j->processing_s = uptime_s();
     s_stats.active_job_id = id;
   }
   xSemaphoreGive(s_stats_mtx);
+}
+
+static void expire_stale_pending_jobs() {
+  if (!s_stats_mtx || xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(20)) != pdTRUE) return;
+  uint32_t now_s = uptime_s();
+  uint32_t expired_ids[PROXY_MAX_JOBS];
+  size_t expired_cnt = 0;
+  for (size_t i = 0; i < s_job_count; i++) {
+    if (s_jobs[i].ipp_state == 3 && (now_s - s_jobs[i].created_s) >= PENDING_JOB_TIMEOUT_S) {
+      s_jobs[i].ipp_state = 8;
+      strlcpy(s_jobs[i].state_str, "aborted", sizeof(s_jobs[i].state_str));
+      strlcpy(s_jobs[i].reason, "aborted-by-system", sizeof(s_jobs[i].reason));
+      s_jobs[i].completed_s = now_s;
+      if (expired_cnt < PROXY_MAX_JOBS) expired_ids[expired_cnt++] = s_jobs[i].id;
+    }
+  }
+  xSemaphoreGive(s_stats_mtx);
+  for (size_t i = 0; i < expired_cnt; i++) {
+    log_printf(TAG, "Job #%u expired (pending > %us without Send-Document)",
+               expired_ids[i], (unsigned)PENDING_JOB_TIMEOUT_S);
+  }
 }
 
 static void job_update_progress(uint32_t id, uint32_t pages, uint32_t bytes) {
@@ -652,18 +677,22 @@ struct PaperEntry {
 };
 
 static constexpr PaperEntry kPapers[] = {
-  { "iso_a4_210x297mm",  21000, 29700 },
-  { "iso_a5_148x210mm",  14800, 21000 },
-  { "iso_a6_105x148mm",  10500, 14800 },
-  { "jis_b5_182x257mm",  18200, 25700 },
-  { "na_letter_8.5x11in", 21590, 27940 },
-  { "iso_c5_162x229mm",  16200, 22900 },
-  { "iso_dl_110x220mm",  11000, 22000 },
+  { "iso_a4_210x297mm",          21000, 29700 },
+  { "iso_a5_148x210mm",          14800, 21000 },
+  { "iso_a6_105x148mm",          10500, 14800 },
+  { "jis_b5_182x257mm",          18200, 25700 },
+  { "na_letter_8.5x11in",        21590, 27940 },
+  { "na_legal_8.5x14in",         21590, 35560 },
+  { "na_executive_7.25x10.5in",  18415, 26670 },
+  { "iso_c5_162x229mm",          16200, 22900 },
+  { "iso_dl_110x220mm",          11000, 22000 },
+  { "na_number-10_4.125x9.5in",  10478, 24130 },
 };
 
 static void emit_job_attrs(IppResp &r, const IppJobRecord &j, const String &base_uri) {
   char juri[96];
   snprintf(juri, sizeof(juri), "%s/%u", base_uri.c_str(), j.id);
+  int32_t koctets = (int32_t)((j.bytes + 1023u) / 1024u);
   r.group(0x02); // job-attributes-tag
   r.i32(0x21, "job-id", (int32_t)j.id);
   r.str(0x45, "job-uri", juri);
@@ -672,8 +701,12 @@ static void emit_job_attrs(IppResp &r, const IppJobRecord &j, const String &base
   r.i32(0x23, "job-state", j.ipp_state);
   r.str(0x44, "job-state-reasons", j.reason[0] ? j.reason : "none");
   r.i32(0x21, "job-impressions-completed", (int32_t)j.pages);
-  r.i32(0x21, "job-k-octets", (int32_t)((j.bytes + 1023u) / 1024u));
+  r.i32(0x21, "job-k-octets", koctets);
+  r.i32(0x21, "job-k-octets-processed", koctets);
   r.i32(0x21, "time-at-creation", (int32_t)(j.created_s ? j.created_s : 1));
+  if (j.processing_s > 0) {
+    r.i32(0x21, "time-at-processing", (int32_t)j.processing_s);
+  }
   if (j.completed_s > 0) {
     r.i32(0x21, "time-at-completed", (int32_t)j.completed_s);
   }
@@ -765,7 +798,10 @@ static void build_get_printer_attributes(IppResp &r, IppRequest &req, const Stri
   if (W("printer-state-reasons")) r.str(0x44, "printer-state-reasons", reason);
   if (W("printer-state-message")) r.str(0x41, "printer-state-message", state_msg);
   if (W("printer-state-change-time")) r.i32(0x21, "printer-state-change-time", 1);
+  if (W("printer-state-change-date-time")) r.novalue("printer-state-change-date-time");
   if (W("printer-config-change-time")) r.i32(0x21, "printer-config-change-time", 1);
+  if (W("printer-config-change-date-time")) r.novalue("printer-config-change-date-time");
+  if (W("printer-current-time")) r.novalue("printer-current-time");
   if (W("printer-is-accepting-jobs")) r.boolean("printer-is-accepting-jobs", u->has_raw_printer);
   if (W("queued-job-count")) r.i32(0x21, "queued-job-count", ps.active_job_id ? 1 : 0);
   if (W("printer-up-time")) r.i32(0x21, "printer-up-time", (int32_t)(uptime_s() + 1));
@@ -811,6 +847,7 @@ static void build_get_printer_attributes(IppResp &r, IppRequest &req, const Stri
 
   if (W("compression-supported")) r.str(0x44, "compression-supported", "none");
   if (W("pdl-override-supported")) r.str(0x44, "pdl-override-supported", "attempted");
+  if (W("overrides-supported")) r.str(0x44, "overrides-supported", "document-number");
   if (W("job-ids-supported")) r.boolean("job-ids-supported", true);
   if (W("multiple-document-jobs-supported")) r.boolean("multiple-document-jobs-supported", false);
   if (W("multiple-document-handling-supported")) {
@@ -880,26 +917,24 @@ static void build_get_printer_attributes(IppResp &r, IppRequest &req, const Stri
 
   if (W("printer-resolution-default")) r.resolution("printer-resolution-default", 600, 600);
   if (W("printer-resolution-supported")) {
-    r.resolution("printer-resolution-supported", 300, 300);
-    r.resolution(nullptr, 600, 600);
+    r.resolution("printer-resolution-supported", 600, 600);
   }
 
-  // Apple AirPrint URF capabilities (strictly matches mDNS URF & Color=F / Copies=F)
+  // Apple AirPrint URF capabilities (strictly locked to 600 DPI; matches mDNS URF & Color=F / Copies=F)
   if (W("urf-supported")) {
     r.str(0x44, "urf-supported", "V1.4");
     r.str(0x44, nullptr, "W8");
     r.str(0x44, nullptr, "CP1");
-    r.str(0x44, nullptr, "RS300-600");
+    r.str(0x44, nullptr, "RS600");
     r.str(0x44, nullptr, "DM1");
     r.str(0x44, nullptr, "PQ3-4-5");
     r.str(0x44, nullptr, "IS1");
     r.str(0x44, nullptr, "MT1");
   }
 
-  // PWG Raster capabilities (Android Mopria / Windows / Linux)
+  // PWG Raster capabilities (Android Default Print Service / Mopria / Windows / Linux -> locked 600 DPI)
   if (W("pwg-raster-document-resolution-supported")) {
-    r.resolution("pwg-raster-document-resolution-supported", 300, 300);
-    r.resolution(nullptr, 600, 600);
+    r.resolution("pwg-raster-document-resolution-supported", 600, 600);
   }
   if (W("pwg-raster-document-type-supported")) r.str(0x44, "pwg-raster-document-type-supported", "sgray_8");
   if (W("pwg-raster-document-sheet-back")) r.str(0x44, "pwg-raster-document-sheet-back", "normal");
@@ -1014,7 +1049,7 @@ static bool send_http_ipp_response(int fd, const IppResp &resp, bool keep_alive)
                       "Connection: %s\r\n%s\r\n",
                       (unsigned)resp.len,
                       keep_alive ? "keep-alive" : "close",
-                      keep_alive ? "Keep-Alive: timeout=8, max=32\r\n" : "");
+                      keep_alive ? "Keep-Alive: timeout=3, max=32\r\n" : "");
   if (!sock_write_all(fd, (const uint8_t *)hdr, (size_t)hlen)) return false;
   return sock_write_all(fd, resp.buf, resp.len);
 }
@@ -1650,8 +1685,13 @@ static void ipp_srv_task(void *arg) {
   log_printf(TAG, "AirPrint IPP 2.0 select() server listening on port %u (%d slots + %d print workers)",
              s_port, MAX_CLIENTS, MAX_PRINT_WORKERS);
 
+  uint32_t last_expire_ms = millis();
   while (true) {
     uint32_t now = millis();
+    if ((now - last_expire_ms) >= 2000u) {
+      last_expire_ms = now;
+      expire_stale_pending_jobs();
+    }
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(srv, &rfds);

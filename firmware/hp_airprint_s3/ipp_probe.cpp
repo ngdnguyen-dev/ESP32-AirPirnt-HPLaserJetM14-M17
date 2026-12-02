@@ -114,7 +114,7 @@ void ipp_caps_init_defaults() {
     strlcpy(s_caps.usb_mfg, "HP", sizeof(s_caps.usb_mfg));
     strlcpy(s_caps.usb_mdl, "HP LaserJet M14-M17", sizeof(s_caps.usb_mdl));
     make_deterministic_uuid(s_caps.uuid, sizeof(s_caps.uuid));
-    strlcpy(s_caps.urf, "V1.4,W8,CP1,RS300-600,DM1,PQ3-4-5,IS1,MT1", sizeof(s_caps.urf));
+    strlcpy(s_caps.urf, "V1.4,W8,CP1,RS600,DM1,PQ3-4-5,IS1,MT1", sizeof(s_caps.urf));
     strlcpy(s_caps.pdl, "application/octet-stream,image/pwg-raster,image/urf", sizeof(s_caps.pdl));
     s_caps.color = false;
     s_caps.duplex = false;
@@ -223,7 +223,7 @@ bool ipp_probe_printer() {
     strlcpy(caps->state_reasons, "none", sizeof(caps->state_reasons));
   }
 
-  strlcpy(caps->urf, "V1.4,W8,CP1,RS300-600,DM1,PQ3-4-5,IS1,MT1", sizeof(caps->urf));
+  strlcpy(caps->urf, "V1.4,W8,CP1,RS600,DM1,PQ3-4-5,IS1,MT1", sizeof(caps->urf));
   strlcpy(caps->pdl, "application/octet-stream,image/pwg-raster,image/urf", sizeof(caps->pdl));
   caps->color = false;
   caps->duplex = false;
@@ -248,7 +248,7 @@ bool ipp_probe_printer() {
   // Safely read 28-byte hardware lifetime PAGECOUNT (<64B, zero BBLEER)
   ipp_refresh_pagecount();
 
-  log_printf(TAG, "Printer ready: \"%s\" (IF0 PWG_RASTER 300/600dpi sgray_8, port=0x%02X, state=%s)",
+  log_printf(TAG, "Printer ready: \"%s\" (IF0 PWG_RASTER 600dpi sgray_8, port=0x%02X, state=%s)",
              log_model, ps, log_reasons);
   return true;
 }
