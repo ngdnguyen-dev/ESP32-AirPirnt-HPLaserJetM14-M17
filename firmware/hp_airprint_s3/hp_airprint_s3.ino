@@ -37,6 +37,10 @@ static uint32_t g_probe_next_ms = 0;
 static int g_probe_retries = 0;
 
 static uint32_t g_wifi_retry_ms = 0;
+static uint32_t g_ap_next_scan_ms = 0;
+static bool g_ap_scanning = false;
+static bool g_ap_connecting = false;
+static uint32_t g_ap_connect_start_ms = 0;
 
 static void on_usb_printer_event(bool connected) {
   g_usb_connected_evt = connected;
@@ -55,9 +59,12 @@ static void on_usb_printer_event(bool connected) {
 
 static void start_ap_setup() {
   g_ap_mode = true;
-  // CRITICAL: disable STA auto-reconnect & scanning before opening SoftAP!
-  // ESP32-S3 has a single 2.4 GHz radio; if STA keeps scanning channels 1..13
-  // for a missing old router, phones cannot join "HP-AirPrint-Setup".
+  g_ap_scanning = false;
+  g_ap_connecting = false;
+  // Keep SoftAP quiet on channel 6 for 25s before first background STA check
+  g_ap_next_scan_ms = millis() + 25000UL;
+  // CRITICAL: disable continuous STA auto-reconnect so the single 2.4 GHz radio
+  // stays locked on channel 6 and phones/PCs join "HP-AirPrint-Setup" reliably!
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(false, false);
   delay(120);
@@ -214,53 +221,100 @@ void loop() {
     }
   }
 
-  // Auto-reconnect Wi-Fi STA with hard STA reset & watchdog reboot if wedged offline
+  // STA lost Wi-Fi while running: retry silently for 30s, then automatically open
+  // HP-AirPrint-Setup AP while still periodically checking for the old Wi-Fi!
   if (!g_ap_mode && g_cfg.wifi_ssid[0]) {
     static uint32_t s_wifi_down_since = 0;
-    static int s_wifi_hard_resets = 0;
     if (WiFi.status() == WL_CONNECTED) {
       s_wifi_down_since = 0;
-      s_wifi_hard_resets = 0;
     } else {
       uint32_t now = millis();
       if (s_wifi_down_since == 0) s_wifi_down_since = now;
-      if ((int32_t)(now - g_wifi_retry_ms) >= 0) {
-        g_wifi_retry_ms = now + 10000;
-        if ((now - s_wifi_down_since) >= 45000) {
-          s_wifi_hard_resets++;
-          if (s_wifi_hard_resets >= 4) {
-            log_printf(TAG, "Wi-Fi wedged offline >3m -> rebooting ESP32-S3 to recover!");
-            delay(300);
-            ESP.restart();
-          }
-          log_printf(TAG, "Wi-Fi hard STA reset #%d...", s_wifi_hard_resets);
-          WiFi.disconnect(false, false);
-          delay(150);
-          WiFi.setSleep(false);
-          WiFi.begin(g_cfg.wifi_ssid, g_cfg.wifi_pass);
-          s_wifi_down_since = now;
-        } else {
-          log_printf(TAG, "Wi-Fi lost, reconnecting...");
-          WiFi.reconnect();
-        }
+      if ((now - s_wifi_down_since) >= 30000UL) {
+        log_printf(TAG, "Wi-Fi \"%s\" offline >30s -> opening HP-AirPrint-Setup while keeping auto-reconnect!",
+                   g_cfg.wifi_ssid);
+        s_wifi_down_since = 0;
+        airprint_mdns_stop();
+        start_ap_setup();
+      } else if ((int32_t)(now - g_wifi_retry_ms) >= 0) {
+        g_wifi_retry_ms = now + 8000;
+        log_printf(TAG, "Wi-Fi lost, reconnecting...");
+        WiFi.reconnect();
       }
     }
   }
 
-  // In AP fallback with saved credentials: keep AP radio 100% quiet while clients
-  // are setting up Wi-Fi. Only if 0 clients connect for 5 minutes (e.g. temporary
-  // router power outage), reboot once to retry the saved Wi-Fi cleanly.
+  // Smart AP+STA mode: keeps HP-AirPrint-Setup rock-solid on ch 6 AND continuously
+  // watches for the saved Wi-Fi every 25s whenever no client is connected to Setup!
   if (g_ap_mode && g_cfg.wifi_ssid[0]) {
-    static uint32_t s_ap_idle_since = 0;
-    if (WiFi.softAPgetStationNum() > 0) {
-      s_ap_idle_since = millis();
-    } else {
-      uint32_t now = millis();
-      if (s_ap_idle_since == 0) s_ap_idle_since = now;
-      if ((now - s_ap_idle_since) >= 300000UL) {
-        log_printf(TAG, "AP setup idle 5m with saved Wi-Fi -> rebooting to retry STA...");
-        delay(200);
-        ESP.restart();
+    uint32_t now = millis();
+    bool has_ap_client = (WiFi.softAPgetStationNum() > 0);
+
+    if (WiFi.status() == WL_CONNECTED) {
+      log_printf(TAG, "Saved Wi-Fi \"%s\" recovered! IP=%s -> leaving AP Setup",
+                 g_cfg.wifi_ssid, WiFi.localIP().toString().c_str());
+      g_ap_mode = false;
+      g_ap_scanning = false;
+      g_ap_connecting = false;
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_STA);
+      WiFi.setHostname(g_cfg.hostname);
+      WiFi.setAutoReconnect(true);
+      WiFi.setSleep(false);
+      web_ui_set_ap_mode(false);
+      airprint_mdns_start(g_cfg.hostname, g_cfg.printer_name);
+    } else if (has_ap_client) {
+      // User is actively configuring via HP-AirPrint-Setup: pause all STA scans/retries!
+      if (g_ap_connecting) {
+        WiFi.disconnect(false, false);
+        g_ap_connecting = false;
+      }
+      if (g_ap_scanning && WiFi.scanComplete() >= 0) {
+        WiFi.scanDelete();
+        g_ap_scanning = false;
+      }
+      g_ap_next_scan_ms = now + 25000UL;
+    } else if (g_ap_connecting) {
+      if ((now - g_ap_connect_start_ms) >= 12000UL) {
+        log_printf(TAG, "Background reconnect to \"%s\" timed out -> staying in AP Setup", g_cfg.wifi_ssid);
+        WiFi.disconnect(false, false);
+        g_ap_connecting = false;
+        g_ap_next_scan_ms = now + 25000UL;
+      }
+    } else if (g_ap_scanning) {
+      int n = WiFi.scanComplete();
+      if (n >= 0) {
+        bool found = false;
+        int32_t ch = 0;
+        for (int i = 0; i < n; i++) {
+          if (WiFi.SSID(i) == g_cfg.wifi_ssid) {
+            found = true;
+            ch = WiFi.channel(i);
+            break;
+          }
+        }
+        WiFi.scanDelete();
+        g_ap_scanning = false;
+        if (found) {
+          log_printf(TAG, "Found saved Wi-Fi \"%s\" (ch %ld) -> reconnecting...", g_cfg.wifi_ssid, (long)ch);
+          WiFi.setHostname(g_cfg.hostname);
+          WiFi.begin(g_cfg.wifi_ssid, g_cfg.wifi_pass);
+          g_ap_connecting = true;
+          g_ap_connect_start_ms = now;
+        } else {
+          g_ap_next_scan_ms = now + 25000UL;
+        }
+      } else if (n == WIFI_SCAN_FAILED) {
+        g_ap_scanning = false;
+        g_ap_next_scan_ms = now + 25000UL;
+      }
+    } else if ((int32_t)(now - g_ap_next_scan_ms) >= 0) {
+      // Fast 1.2s async scan every 25s while 0 setup clients are connected (~95% quiet AP duty cycle)
+      int res = WiFi.scanNetworks(true, false, false, 100);
+      if (res == WIFI_SCAN_RUNNING) {
+        g_ap_scanning = true;
+      } else {
+        g_ap_next_scan_ms = now + 25000UL;
       }
     }
   }

@@ -268,6 +268,14 @@ static void handle_state() {
 }
 
 static void handle_scan() {
+  if (WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
+    uint32_t t0 = millis();
+    while (WiFi.scanComplete() == WIFI_SCAN_RUNNING && (millis() - t0) < 3000) {
+      esp_task_wdt_reset();
+      delay(25);
+    }
+  }
+  WiFi.scanDelete();
   esp_task_wdt_reset();
   int n = WiFi.scanNetworks(false, false, false, 180);
   esp_task_wdt_reset();
