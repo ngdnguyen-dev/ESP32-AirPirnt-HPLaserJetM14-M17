@@ -55,9 +55,16 @@ static void on_usb_printer_event(bool connected) {
 
 static void start_ap_setup() {
   g_ap_mode = true;
+  // CRITICAL: disable STA auto-reconnect & scanning before opening SoftAP!
+  // ESP32-S3 has a single 2.4 GHz radio; if STA keeps scanning channels 1..13
+  // for a missing old router, phones cannot join "HP-AirPrint-Setup".
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, false);
+  delay(120);
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP("HP-AirPrint-Setup");
-  log_printf(TAG, "AP Setup mode started: Wi-Fi \"HP-AirPrint-Setup\" -> http://%s/",
+  WiFi.setSleep(false);
+  WiFi.softAP("HP-AirPrint-Setup", nullptr, 6, 0, 4);
+  log_printf(TAG, "AP Setup mode started: Wi-Fi \"HP-AirPrint-Setup\" (ch 6) -> http://%s/",
              WiFi.softAPIP().toString().c_str());
   web_ui_set_ap_mode(true);
 }
@@ -68,6 +75,7 @@ static bool connect_wifi_sta(uint32_t timeout_ms) {
   log_printf(TAG, "Connecting to Wi-Fi \"%s\"...", g_cfg.wifi_ssid);
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(g_cfg.hostname);
+  WiFi.setAutoReconnect(true);
   WiFi.setSleep(false); // Low latency for AirPrint & mDNS responsiveness!
   WiFi.begin(g_cfg.wifi_ssid, g_cfg.wifi_pass);
 
@@ -84,7 +92,9 @@ static bool connect_wifi_sta(uint32_t timeout_ms) {
     return true;
   }
 
-  log_printf(TAG, "Wi-Fi connect timeout (status=%d)", (int)WiFi.status());
+  log_printf(TAG, "Wi-Fi connect timeout (status=%d) -> stopping STA scan", (int)WiFi.status());
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, false);
   return false;
 }
 
@@ -103,7 +113,9 @@ static void handle_boot_button() {
   } else if (low && !held_handled && (now - press_start) >= 5000) {
     held_handled = true;
     log_printf(TAG, "BOOT button held 5s -> clearing Wi-Fi config and rebooting to AP setup!");
+    rgb_led_preview(160, 40, 255, 1000);
     config_clear_wifi();
+    WiFi.disconnect(false, true); // Also wipe ESP-IDF nvs.net80211 cached credentials
     delay(500);
     ESP.restart();
   } else if (!low && last_low && !held_handled) {
@@ -138,6 +150,10 @@ void setup() {
   rgb_led_init(&g_cfg);
   ipp_caps_init_defaults();
   ipp_caps_bind_config(&g_cfg);
+
+  // Config is persisted in our own NVS namespace; prevent ghost creds in ESP-IDF nvs.net80211
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);
 
   // Start USB Host first so printer enumerates right away while Wi-Fi connects
   usb_ipp_init(on_usb_printer_event);
@@ -231,15 +247,22 @@ void loop() {
     }
   }
 
-  // If in AP fallback with saved credentials and STA eventually connects, promote to STA + start mDNS
-  if (g_ap_mode && g_cfg.wifi_ssid[0] && WiFi.status() == WL_CONNECTED) {
-    log_printf(TAG, "Wi-Fi STA recovered! IP=%s", WiFi.localIP().toString().c_str());
-    g_ap_mode = false;
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
-    web_ui_set_ap_mode(false);
-    airprint_mdns_start(g_cfg.hostname, g_cfg.printer_name);
+  // In AP fallback with saved credentials: keep AP radio 100% quiet while clients
+  // are setting up Wi-Fi. Only if 0 clients connect for 5 minutes (e.g. temporary
+  // router power outage), reboot once to retry the saved Wi-Fi cleanly.
+  if (g_ap_mode && g_cfg.wifi_ssid[0]) {
+    static uint32_t s_ap_idle_since = 0;
+    if (WiFi.softAPgetStationNum() > 0) {
+      s_ap_idle_since = millis();
+    } else {
+      uint32_t now = millis();
+      if (s_ap_idle_since == 0) s_ap_idle_since = now;
+      if ((now - s_ap_idle_since) >= 300000UL) {
+        log_printf(TAG, "AP setup idle 5m with saved Wi-Fi -> rebooting to retry STA...");
+        delay(200);
+        ESP.restart();
+      }
+    }
   }
 
   // Update onboard WS2812 RGB LED based on live status or user mode,

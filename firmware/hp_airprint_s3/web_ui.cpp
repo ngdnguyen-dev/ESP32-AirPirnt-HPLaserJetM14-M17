@@ -268,7 +268,9 @@ static void handle_state() {
 }
 
 static void handle_scan() {
-  int n = WiFi.scanNetworks();
+  esp_task_wdt_reset();
+  int n = WiFi.scanNetworks(false, false, false, 180);
+  esp_task_wdt_reset();
   String j = "[";
   for (int i = 0; i < n; i++) {
     if (i > 0) j += ",";
