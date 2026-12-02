@@ -11,6 +11,8 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <time.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
 
 #include "log_ring.h"
@@ -41,6 +43,32 @@ static uint32_t g_ap_next_scan_ms = 0;
 static bool g_ap_scanning = false;
 static bool g_ap_connecting = false;
 static uint32_t g_ap_connect_start_ms = 0;
+static bool g_sntp_started = false;
+static bool g_sntp_logged = false;
+
+static const char *boot_reset_reason_str() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "poweron";
+    case ESP_RST_EXT:       return "ext_pin";
+    case ESP_RST_SW:        return "sw_reboot";
+    case ESP_RST_PANIC:     return "panic";
+    case ESP_RST_INT_WDT:   return "int_wdt";
+    case ESP_RST_TASK_WDT:  return "task_wdt";
+    case ESP_RST_WDT:       return "other_wdt";
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_BROWNOUT:  return "brownout";
+    case ESP_RST_SDIO:      return "sdio";
+    case ESP_RST_USB:       return "usb";
+    case ESP_RST_JTAG:      return "jtag";
+    default:                return "unknown";
+  }
+}
+
+static void start_sntp_utc7() {
+  if (g_sntp_started) return;
+  g_sntp_started = true;
+  configTzTime("ICT-7", "pool.ntp.org", "time.google.com", "time.cloudflare.com");
+}
 
 static void on_usb_printer_event(bool connected) {
   g_usb_connected_evt = connected;
@@ -150,8 +178,8 @@ void setup() {
   log_ring_init();
   log_printf(TAG, "==========================================");
   log_printf(TAG, "HP LaserJet M14-M17 AirPrint Bridge v%s (ESP32-S3)", FW_VERSION);
-  log_printf(TAG, "Build: %s %s | Free Heap: %u B | PSRAM: %u B",
-             __DATE__, __TIME__, ESP.getFreeHeap(), ESP.getPsramSize());
+  log_printf(TAG, "Build: %s %s | Heap: %u B | PSRAM: %u B | Reset: %s",
+             __DATE__, __TIME__, ESP.getFreeHeap(), ESP.getPsramSize(), boot_reset_reason_str());
 
   config_load(&g_cfg);
   rgb_led_init(&g_cfg);
@@ -166,6 +194,7 @@ void setup() {
   usb_ipp_init(on_usb_printer_event);
 
   if (connect_wifi_sta(15000)) {
+    start_sntp_utc7();
     airprint_mdns_start(g_cfg.hostname, g_cfg.printer_name);
     web_ui_init(&g_cfg, false);
   } else {
@@ -262,6 +291,7 @@ void loop() {
       WiFi.setAutoReconnect(true);
       WiFi.setSleep(false);
       web_ui_set_ap_mode(false);
+      start_sntp_utc7();
       airprint_mdns_start(g_cfg.hostname, g_cfg.printer_name);
     } else if (has_ap_client) {
       // User is actively configuring via HP-AirPrint-Setup: pause all STA scans/retries!
@@ -316,6 +346,19 @@ void loop() {
       } else {
         g_ap_next_scan_ms = now + 25000UL;
       }
+    }
+  }
+
+  // Log SNTP wall-clock sync once (UTC+7 Vietnam time)
+  if (g_sntp_started && !g_sntp_logged) {
+    time_t now_t = time(nullptr);
+    if (now_t >= 1700000000L) {
+      g_sntp_logged = true;
+      struct tm tm_v;
+      localtime_r(&now_t, &tm_v);
+      log_printf(TAG, "SNTP time synced: %04d-%02d-%02d %02d:%02d:%02d (UTC+7)",
+                 tm_v.tm_year + 1900, tm_v.tm_mon + 1, tm_v.tm_mday,
+                 tm_v.tm_hour, tm_v.tm_min, tm_v.tm_sec);
     }
   }
 

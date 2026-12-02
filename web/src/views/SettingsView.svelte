@@ -257,6 +257,21 @@
     }
   }
 
+  async function toggleDryRun() {
+    const next = !ex?.sys.dry_run;
+    try {
+      const body = new URLSearchParams({ on: next ? '1' : '0' });
+      const r = await fetch('/api/devmode', { method: 'POST', body });
+      const js = await r.json();
+      if (!r.ok || !js.ok) throw new Error(`HTTP ${r.status}`);
+      toast(js.dry_run ? t('st_dry_run_enabled') : t('st_dry_run_disabled'), 'ok', [], 5000);
+      setTimeout(refresh, 250);
+      setTimeout(loadLogs, 350);
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    }
+  }
+
   async function softResetPrinter() {
     resetting = true;
     try {
@@ -666,7 +681,16 @@
         <div><dt>PDLs</dt><dd class="wrap-all">{ex.ipp.pdl || '—'}</dd></div>
         <div><dt>UUID</dt><dd class="wrap-all">{ex.ipp.uuid || '—'}</dd></div>
         <div><dt>{t('st_traffic')}</dt><dd>{t('st_traffic_fmt', { jobs: ex.proxy.print_requests, bytes: formatSize(ex.proxy.bytes_sent), req: ex.proxy.total_requests, err: ex.proxy.errors })}</dd></div>
-        <div><dt>{t('st_sys')}</dt><dd>{t('st_sys_fmt', { ram: Math.round(ex.sys.free_heap / 1024), m: Math.floor(ex.sys.uptime_s / 60), s: ex.sys.uptime_s % 60 })}</dd></div>
+        <div>
+          <dt>{t('st_sys')}</dt>
+          <dd>{t('st_sys_fmt', {
+            ram: Math.round(ex.sys.free_heap / 1024),
+            min: Math.round((ex.sys.min_free_heap ?? ex.sys.free_heap) / 1024),
+            rst: ex.sys.reset_reason || 'poweron',
+            m: Math.floor(ex.sys.uptime_s / 60),
+            s: ex.sys.uptime_s % 60,
+          })}</dd>
+        </div>
         <div>
           <dt>{t('st_psram')}</dt>
           <dd>
@@ -700,6 +724,9 @@
       <button class="btn" onclick={softResetPrinter} disabled={resetting || !ex?.usb.connected}>
         {#if resetting}<LoaderCircle size={16} class="spin" />{:else}<RotateCcw size={16} />{/if}
         {resetting ? t('st_usb_resetting') : t('st_usb_reset')}
+      </button>
+      <button class="btn" class:primary={ex?.sys.dry_run} onclick={toggleDryRun}>
+        <Zap size={16} /> {ex?.sys.dry_run ? t('st_dry_run_on') : t('st_dry_run_off')}
       </button>
       <button class="btn danger" onclick={() => postAction('/api/reboot', t('st_rebooting'), t('st_reboot'))}>
         <Power size={16} /> {t('st_reboot')}

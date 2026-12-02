@@ -169,20 +169,21 @@ void rgb_led_loop(bool ap_mode, bool wifi_ok, bool usb_ok, bool printing, bool e
     hue_to_rgb(hue, r, g, b);
   } else {
     // RGB_STATUS: customizable per-state colors + distinct animation per condition
+    // Error (e.g. mid-job paper-out on HP M15a) takes priority over printing so user notices immediately!
     uint8_t br = 0, bg = 0, bb = 0;
-    if (printing) {
+    if (error_state) {
+      unpack_rgb(s_col_error, br, bg, bb);
+      bool on = ((now / 350u) & 1u) == 0;
+      r = on ? br : 0;
+      g = on ? bg : 0;
+      b = on ? bb : 0;
+    } else if (printing) {
       unpack_rgb(s_col_print, br, bg, bb);
       uint8_t w = tri_wave(now, 700);
       uint16_t f = 60u + ((uint16_t)w * 195u) / 255u;
       r = (uint8_t)(((uint16_t)br * f) / 255u);
       g = (uint8_t)(((uint16_t)bg * f) / 255u);
       b = (uint8_t)(((uint16_t)bb * f) / 255u);
-    } else if (error_state) {
-      unpack_rgb(s_col_error, br, bg, bb);
-      bool on = ((now / 350u) & 1u) == 0;
-      r = on ? br : 0;
-      g = on ? bg : 0;
-      b = on ? bb : 0;
     } else if (ap_mode) {
       unpack_rgb(s_col_ap, br, bg, bb);
       uint8_t w = tri_wave(now, 2400);

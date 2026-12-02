@@ -7,6 +7,7 @@
 #include "log_ring.h"
 
 #include <WiFi.h>
+#include <time.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -47,11 +48,14 @@ struct IppJobRecord {
   uint32_t created_s;
   uint32_t processing_s;
   uint32_t completed_s;
+  uint32_t created_epoch;
+  uint32_t completed_epoch;
   volatile bool cancel_req;
 };
 
 static uint16_t s_port = 631;
 static char s_printer_name[64] = "HP LaserJet M15a";
+static volatile bool s_dry_run = false;
 static SemaphoreHandle_t s_stats_mtx = nullptr;
 static SemaphoreHandle_t s_print_sem = nullptr;
 static uint8_t *s_shared_resp = nullptr;
@@ -62,6 +66,20 @@ static uint32_t s_next_job_id = 1;
 
 static uint32_t uptime_s() {
   return (uint32_t)(millis() / 1000UL);
+}
+
+static uint32_t current_epoch_s() {
+  time_t t = time(nullptr);
+  return (t >= 1700000000L) ? (uint32_t)t : 0u;
+}
+
+void ipp_proxy_set_dry_run(bool on) {
+  s_dry_run = on;
+  log_printf(TAG, "Dry-run mode (no paper/toner sink): %s", on ? "ENABLED" : "DISABLED");
+}
+
+bool ipp_proxy_get_dry_run() {
+  return s_dry_run;
 }
 
 static String current_ip_str() {
@@ -85,6 +103,7 @@ static uint32_t job_create(const char *name, const char *user, bool start_proces
     strlcpy(j.name, (name && name[0]) ? name : "AirPrint Job", sizeof(j.name));
     strlcpy(j.user, (user && user[0]) ? user : "AirPrint", sizeof(j.user));
     j.created_s = uptime_s();
+    j.created_epoch = current_epoch_s();
     if (start_processing) {
       j.processing_s = j.created_s;
       strlcpy(j.state_str, "processing", sizeof(j.state_str));
@@ -151,7 +170,7 @@ static void job_update_progress(uint32_t id, uint32_t pages, uint32_t bytes) {
 }
 
 static void job_finish(uint32_t id, int ipp_state, const char *state_str,
-                       const char *reason, uint32_t pages, uint32_t bytes) {
+                       const char *reason, uint32_t pages, uint32_t bytes, bool dry_run = false) {
   if (!s_stats_mtx || xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return;
   if (IppJobRecord *j = find_job_locked(id)) {
     j->ipp_state = ipp_state;
@@ -160,11 +179,12 @@ static void job_finish(uint32_t id, int ipp_state, const char *state_str,
     j->pages = pages;
     j->bytes = bytes;
     j->completed_s = uptime_s();
+    j->completed_epoch = current_epoch_s();
   }
   if (s_stats.active_job_id == id) s_stats.active_job_id = 0;
-  s_stats.bytes_sent_to_printer += bytes;
+  if (!dry_run) s_stats.bytes_sent_to_printer += bytes;
   xSemaphoreGive(s_stats_mtx);
-  if (ipp_state == 9 && pages > 0) {
+  if (!dry_run && ipp_state == 9 && pages > 0) {
     ipp_toner_on_pages_printed(pages);
   }
 }
@@ -226,8 +246,10 @@ size_t ipp_proxy_get_jobs(ProxyJob *out, size_t max_jobs) {
       strlcpy(out[i].name, s_jobs[i].name, sizeof(out[i].name));
       strlcpy(out[i].user, s_jobs[i].user, sizeof(out[i].user));
       strlcpy(out[i].state, s_jobs[i].state_str, sizeof(out[i].state));
+      strlcpy(out[i].reason, s_jobs[i].reason, sizeof(out[i].reason));
       out[i].bytes = s_jobs[i].bytes;
       out[i].pages = s_jobs[i].pages;
+      out[i].time = s_jobs[i].created_epoch;
     }
     xSemaphoreGive(s_stats_mtx);
   }
@@ -643,6 +665,27 @@ struct IppResp {
     attr_head(0x13, name, 0);
   }
 
+  // RFC 8010 DateTime (tag 0x31, 11 bytes, UTC+7 Vietnam local time)
+  void datetime(const char *name, time_t epoch) {
+    if (epoch < 1700000000L) {
+      novalue(name);
+      return;
+    }
+    struct tm tm_v;
+    localtime_r(&epoch, &tm_v);
+    attr_head(0x31, name, 11);
+    u16((uint16_t)(tm_v.tm_year + 1900));
+    u8((uint8_t)(tm_v.tm_mon + 1));
+    u8((uint8_t)tm_v.tm_mday);
+    u8((uint8_t)tm_v.tm_hour);
+    u8((uint8_t)tm_v.tm_min);
+    u8((uint8_t)tm_v.tm_sec);
+    u8(0);    // deciseconds
+    u8('+');  // UTC offset direction
+    u8(7);    // UTC+7 hours
+    u8(0);    // minutes
+  }
+
   void add_media_size(const char *attr_name, int32_t x_100mm, int32_t y_100mm) {
     beg_col(attr_name);
     mem_i32(0x21, "x-dimension", x_100mm);
@@ -704,11 +747,17 @@ static void emit_job_attrs(IppResp &r, const IppJobRecord &j, const String &base
   r.i32(0x21, "job-k-octets", koctets);
   r.i32(0x21, "job-k-octets-processed", koctets);
   r.i32(0x21, "time-at-creation", (int32_t)(j.created_s ? j.created_s : 1));
+  if (j.created_epoch >= 1700000000u) {
+    r.datetime("date-time-at-creation", (time_t)j.created_epoch);
+  }
   if (j.processing_s > 0) {
     r.i32(0x21, "time-at-processing", (int32_t)j.processing_s);
   }
   if (j.completed_s > 0) {
     r.i32(0x21, "time-at-completed", (int32_t)j.completed_s);
+    if (j.completed_epoch >= 1700000000u) {
+      r.datetime("date-time-at-completed", (time_t)j.completed_epoch);
+    }
   }
   r.i32(0x21, "job-printer-up-time", (int32_t)(uptime_s() + 1));
   r.str(0x45, "job-printer-uri", base_uri.c_str());
@@ -735,25 +784,27 @@ static void build_get_printer_attributes(IppResp &r, IppRequest &req, const Stri
     usb_ipp_get_port_status(&port_st);
   }
 
+  bool dry_run = s_dry_run;
   int pstate = 3; // idle
   const char *reason = "none";
-  const char *state_msg = "Ready";
-  if (!u->has_raw_printer) {
+  const char *state_msg = dry_run ? "Ready (Dry-Run)" : "Ready";
+  if (!u->has_raw_printer && !dry_run) {
     pstate = 5;
     reason = "offline-report";
     state_msg = "Printer not connected";
+  } else if (u->has_raw_printer && (port_st & 0x20)) {
+    // Surface mid-job paper-out live to iPhone/macOS AirPrint while waiting for paper reload!
+    pstate = ps.active_job_id != 0 ? 4 : 5;
+    reason = "media-empty-error";
+    state_msg = "Out of paper";
+  } else if (u->has_raw_printer && !(port_st & 0x08)) {
+    pstate = ps.active_job_id != 0 ? 4 : 5;
+    reason = "other-error";
+    state_msg = "Printer error";
   } else if (ps.active_job_id != 0) {
     pstate = 4; // processing
     reason = "none";
-    state_msg = "Printing";
-  } else if (port_st & 0x20) {
-    pstate = 5;
-    reason = "media-empty";
-    state_msg = "Out of paper";
-  } else if (!(port_st & 0x08)) {
-    pstate = 5;
-    reason = "other-error";
-    state_msg = "Printer error";
+    state_msg = dry_run ? "Printing (Dry-Run)" : "Printing";
   } else if (c->toner_level >= 0 && c->toner_level <= 10) {
     reason = "toner-low-warning";
     state_msg = "Toner low";
@@ -801,8 +852,8 @@ static void build_get_printer_attributes(IppResp &r, IppRequest &req, const Stri
   if (W("printer-state-change-date-time")) r.novalue("printer-state-change-date-time");
   if (W("printer-config-change-time")) r.i32(0x21, "printer-config-change-time", 1);
   if (W("printer-config-change-date-time")) r.novalue("printer-config-change-date-time");
-  if (W("printer-current-time")) r.novalue("printer-current-time");
-  if (W("printer-is-accepting-jobs")) r.boolean("printer-is-accepting-jobs", u->has_raw_printer);
+  if (W("printer-current-time")) r.datetime("printer-current-time", time(nullptr));
+  if (W("printer-is-accepting-jobs")) r.boolean("printer-is-accepting-jobs", u->has_raw_printer || dry_run);
   if (W("queued-job-count")) r.i32(0x21, "queued-job-count", ps.active_job_id ? 1 : 0);
   if (W("printer-up-time")) r.i32(0x21, "printer-up-time", (int32_t)(uptime_s() + 1));
   if (W("pages-per-minute")) r.i32(0x21, "pages-per-minute", 18);
@@ -1153,7 +1204,8 @@ static void print_worker_task(void *arg) {
     IppJobRecord copy = {};
     String base_uri(a->base_uri);
 
-    if (!usb_ipp_has_ipp_channels()) {
+    bool dry_run = s_dry_run;
+    if (!dry_run && !usb_ipp_has_ipp_channels()) {
       br.drain(16384);
       status_code = 0x0506;
       strlcpy(status_msg, "USB printer not connected", sizeof(status_msg));
@@ -1170,17 +1222,17 @@ static void print_worker_task(void *arg) {
         xSemaphoreGive(s_stats_mtx);
       }
 
-      log_printf(TAG, "%s #%u from %s fmt=\"%s\" name=\"%s\" (%s, heap=%u)",
+      log_printf(TAG, "%s #%u%s from %s fmt=\"%s\" name=\"%s\" (%s, heap=%u)",
                  a->op_id == 0x0002 ? "Print-Job" : "Send-Document",
-                 jid, a->peer_ip, a->doc_format,
+                 jid, dry_run ? " [DRY-RUN]" : "", a->peer_ip, a->doc_format,
                  a->job_name[0] ? a->job_name : "AirPrint Job",
                  a->user_name[0] ? a->user_name : "AirPrint",
                  (unsigned)ESP.getFreeHeap());
 
-      int ch = usb_ipp_acquire(30000);
-      if (ch < 0) {
+      int ch = dry_run ? -1 : usb_ipp_acquire(30000);
+      if (!dry_run && ch < 0) {
         br.drain(16384);
-        job_finish(jid, 8, "aborted", "printer-busy", 0, 0);
+        job_finish(jid, 8, "aborted", "printer-busy", 0, 0, false);
         status_code = 0x0507;
         strlcpy(status_msg, "Printer busy", sizeof(status_msg));
       } else {
@@ -1189,27 +1241,30 @@ static void print_worker_task(void *arg) {
         uint32_t t0 = millis();
 
         RasterConvertResult cr = raster_stream_to_usb(
-            ch, body_read_cb, &br, cancel_ptr, on_print_progress, &pctx);
+            ch, body_read_cb, &br, cancel_ptr, on_print_progress, &pctx, dry_run);
 
-        usb_ipp_release(ch);
+        if (!dry_run && ch >= 0) usb_ipp_release(ch);
 
-        if (!br.done && !br.err) br.drain(65536);
+        if (!br.done && !br.err && !cr.canceled) br.drain(65536);
 
         uint32_t dt = millis() - t0;
+        UBaseType_t stk_free = uxTaskGetStackHighWaterMark(nullptr);
         if (cr.ok) {
           uint32_t kbps = dt > 0 ? (uint32_t)((uint64_t)cr.usb_bytes * 1000ULL / ((uint64_t)dt * 1024ULL)) : 0;
-          log_printf(TAG, "Job #%u DONE: %u page(s), %u B in -> %u B USB in %u ms (%u KB/s, heap=%u)",
-                     jid, cr.pages, cr.input_bytes, cr.usb_bytes, dt, kbps, (unsigned)ESP.getFreeHeap());
-          job_finish(jid, 9, "completed", "job-completed-successfully", cr.pages, cr.usb_bytes);
+          log_printf(TAG, "Job #%u DONE%s: %u page(s), %u B in -> %u B PWG in %u ms (%u KB/s, crc=%08X, min_heap=%u, stk=%u)",
+                     jid, dry_run ? " [DRY-RUN]" : "", cr.pages, cr.input_bytes, cr.usb_bytes, dt, kbps,
+                     cr.crc32, (unsigned)ESP.getMinFreeHeap(), (unsigned)stk_free);
+          job_finish(jid, 9, "completed", "job-completed-successfully", cr.pages, cr.usb_bytes, dry_run);
           status_code = 0x0000;
         } else if (a->op_id == 0x0006 && cr.input_bytes == 0 && a->last_document) {
           log_printf(TAG, "Send-Document #%u (chunked empty close) from %s", jid, a->peer_ip);
-          job_finish(jid, 9, "completed", "job-completed-successfully", 0, 0);
+          job_finish(jid, 9, "completed", "job-completed-successfully", 0, 0, dry_run);
           status_code = 0x0000;
         } else {
-          bool canceled = (cancel_ptr && *cancel_ptr);
-          log_printf(TAG, "Job #%u %s: %s (%u B in, %u B USB, %u ms)",
-                     jid, canceled ? "CANCELED" : "FAILED", cr.error, cr.input_bytes, cr.usb_bytes, dt);
+          bool canceled = cr.canceled || (cancel_ptr && *cancel_ptr);
+          log_printf(TAG, "Job #%u %s%s: %s (%u B in, %u B PWG, %u ms, stk=%u)",
+                     jid, canceled ? "CANCELED" : "FAILED", dry_run ? " [DRY-RUN]" : "",
+                     cr.error, cr.input_bytes, cr.usb_bytes, dt, (unsigned)stk_free);
           if (!canceled && s_stats_mtx && xSemaphoreTake(s_stats_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
             s_stats.errors++;
             xSemaphoreGive(s_stats_mtx);
@@ -1217,7 +1272,7 @@ static void print_worker_task(void *arg) {
           job_finish(jid, canceled ? 7 : 8,
                      canceled ? "canceled" : "aborted",
                      canceled ? "job-canceled-by-user" : "aborted-by-system",
-                     cr.pages, cr.usb_bytes);
+                     cr.pages, cr.usb_bytes, dry_run);
           status_code = canceled ? 0x0000 : 0x0504;
           strlcpy(status_msg, cr.error, sizeof(status_msg));
         }
@@ -1431,7 +1486,7 @@ static ReqAction handle_single_request(ClientSlot &slot, bool sr_already_init) {
   if (req->op_id == 0x0005) {
     // Create-Job (used by iPhone/iPad/macOS AirPrint before Send-Document)
     br.drain();
-    if (!usb_ipp_has_ipp_channels()) {
+    if (!usb_ipp_has_ipp_channels() && !s_dry_run) {
       resp.begin(req->ver_maj, req->ver_min, 0x0506, req->req_id, "Printer not connected");
       resp.end();
     } else {

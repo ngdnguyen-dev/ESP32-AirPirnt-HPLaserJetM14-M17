@@ -9,11 +9,31 @@
 #include "log_ring.h"
 
 #include <WiFi.h>
+#include <time.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
+
+static const char *web_reset_reason_str() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "poweron";
+    case ESP_RST_EXT:       return "ext_pin";
+    case ESP_RST_SW:        return "sw_reboot";
+    case ESP_RST_PANIC:     return "panic";
+    case ESP_RST_INT_WDT:   return "int_wdt";
+    case ESP_RST_TASK_WDT:  return "task_wdt";
+    case ESP_RST_WDT:       return "other_wdt";
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_BROWNOUT:  return "brownout";
+    case ESP_RST_SDIO:      return "sdio";
+    case ESP_RST_USB:       return "usb";
+    case ESP_RST_JTAG:      return "jtag";
+    default:                return "unknown";
+  }
+}
 
 static const char *TAG = "WEB";
 
@@ -98,33 +118,43 @@ static void handle_state() {
   char vp[16];
   snprintf(vp, sizeof(vp), "%04X:%04X", u.vid, u.pid);
 
+  bool dry_run = ipp_proxy_get_dry_run();
   const char *pstate = "idle";
   if (p.active_job_id != 0 || c.state == 4) pstate = "processing";
-  else if (!u.has_raw_printer || (u.port_status & 0x20) || !(u.port_status & 0x08) || c.state == 5) pstate = "stopped";
+  else if ((!u.has_raw_printer && !dry_run) || (u.has_raw_printer && ((u.port_status & 0x20) || !(u.port_status & 0x08))) || c.state == 5) pstate = "stopped";
 
-  const char *pmessage = "Ready";
-  if (!u.connected) pmessage = "Printer not connected";
-  else if (!u.has_raw_printer) pmessage = "USB connected (no Printer interface)";
-  else if (p.active_job_id != 0) pmessage = "Printing";
-  else if (u.port_status & 0x20) pmessage = "Out of paper";
-  else if (!(u.port_status & 0x08)) pmessage = "Printer error";
-  else if (c.state == 5) pmessage = "Stopped";
+  const char *pmessage = dry_run ? "Ready (Dry-Run)" : "Ready";
+  if (!u.connected && !dry_run) pmessage = "Printer not connected";
+  else if (!u.has_raw_printer && !dry_run) pmessage = "USB connected (no Printer interface)";
+  else if (u.has_raw_printer && (u.port_status & 0x20)) pmessage = "Out of paper";
+  else if (u.has_raw_printer && !(u.port_status & 0x08)) pmessage = "Printer error";
+  else if (p.active_job_id != 0) pmessage = dry_run ? "Printing (Dry-Run)" : "Printing";
+  else if (c.state == 5 && !dry_run) pmessage = "Stopped";
 
   String j;
-  j.reserve(2400);
+  j.reserve(2600);
   j += "{";
 
   // 1) Svelte UI standard `printer` snapshot
   j += "\"printer\":{";
   j += "\"name\":\"" + json_escape(s_cfg ? s_cfg->printer_name : "HP LaserJet") + "\",";
   j += "\"model\":\"" + json_escape(c.make_model[0] ? c.make_model : u.product) + "\",";
-  j += "\"connected\":" + String(u.has_ipp_usb ? "true" : "false") + ",";
+  j += "\"connected\":" + String((u.has_ipp_usb || dry_run) ? "true" : "false") + ",";
   j += "\"state\":\"" + String(pstate) + "\",";
   j += "\"message\":\"" + json_escape(pmessage) + "\",";
 
-  // reasons array (split CSV c.state_reasons, skipping "none")
+  // reasons array (live EP0 paper-out/fault first, then probed reasons)
   j += "\"reasons\":[";
   bool first_reason = true;
+  bool has_live_paper = u.has_raw_printer && ((u.port_status & 0x20) != 0);
+  bool has_live_err = u.has_raw_printer && ((u.port_status & 0x08) == 0);
+  if (has_live_paper) {
+    j += "\"media-empty-error\"";
+    first_reason = false;
+  } else if (has_live_err) {
+    j += "\"other-error\"";
+    first_reason = false;
+  }
   if (u.connected && c.probed && c.state_reasons[0] && strcmp(c.state_reasons, "none") != 0) {
     const char *rp = c.state_reasons;
     while (*rp) {
@@ -135,9 +165,13 @@ static void handle_state() {
         if (rlen >= sizeof(tok)) rlen = sizeof(tok) - 1;
         memcpy(tok, rp, rlen);
         tok[rlen] = '\0';
-        if (!first_reason) j += ",";
-        j += "\"" + json_escape(tok) + "\"";
-        first_reason = false;
+        bool dup = (has_live_paper && (strcmp(tok, "media-empty") == 0 || strcmp(tok, "media-empty-error") == 0)) ||
+                   (has_live_err && strcmp(tok, "other-error") == 0);
+        if (!dup) {
+          if (!first_reason) j += ",";
+          j += "\"" + json_escape(tok) + "\"";
+          first_reason = false;
+        }
       }
       if (!comma) break;
       rp = comma + 1;
@@ -164,10 +198,10 @@ static void handle_state() {
     j += "\"name\":\"" + json_escape(jobs[i].name) + "\",";
     j += "\"user\":\"" + json_escape(jobs[i].user) + "\",";
     j += "\"state\":\"" + json_escape(jobs[i].state) + "\",";
-    j += "\"reason\":\"\",";
+    j += "\"reason\":\"" + json_escape(jobs[i].reason) + "\",";
     j += "\"pages\":" + String(jobs[i].pages) + ",";
     j += "\"bytes\":" + String(jobs[i].bytes) + ",";
-    j += "\"time\":0}";
+    j += "\"time\":" + String((unsigned long)jobs[i].time) + "}";
   }
   j += "]";
   j += "},";
@@ -250,11 +284,18 @@ static void handle_state() {
   j += "},";
 
   const esp_partition_t *run_part = esp_ota_get_running_partition();
+  time_t now_t = time(nullptr);
+  bool time_synced = (now_t >= 1700000000L);
   j += "\"sys\":{";
   j += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
+  j += "\"min_free_heap\":" + String(ESP.getMinFreeHeap()) + ",";
   j += "\"psram_total\":" + String(ESP.getPsramSize()) + ",";
   j += "\"psram_free\":" + String(ESP.getFreePsram()) + ",";
   j += "\"uptime_s\":" + String(millis() / 1000UL) + ",";
+  j += "\"reset_reason\":\"" + String(web_reset_reason_str()) + "\",";
+  j += "\"dry_run\":" + String(dry_run ? "true" : "false") + ",";
+  j += "\"time_synced\":" + String(time_synced ? "true" : "false") + ",";
+  j += "\"epoch\":" + String(time_synced ? (unsigned long)now_t : 0UL) + ",";
   j += "\"fw_version\":\"" + String(FW_VERSION) + "\",";
   j += "\"build_date\":\"" + String(__DATE__ " " __TIME__) + "\",";
   j += "\"ota_max\":" + String((unsigned long)ESP.getFreeSketchSpace()) + ",";
@@ -665,6 +706,18 @@ static void handle_toner() {
   s_srv.send(200, "application/json", "{\"ok\":true,\"message\":\"Toner level updated!\"}");
 }
 
+static void handle_devmode() {
+  if (s_srv.hasArg("on")) {
+    String v = s_srv.arg("on");
+    bool on = (v == "1" || v == "true" || v == "on");
+    ipp_proxy_set_dry_run(on);
+  }
+  bool cur = ipp_proxy_get_dry_run();
+  String resp = String("{\"ok\":true,\"dry_run\":") + (cur ? "true" : "false") + "}";
+  s_srv.sendHeader("Cache-Control", "no-store");
+  s_srv.send(200, "application/json", resp);
+}
+
 static void handle_identify() {
   rgb_led_identify(2600);
   log_printf(TAG, "RGB Identify flash triggered from Web UI");
@@ -719,6 +772,7 @@ void web_ui_init(AppConfig *cfg, bool ap_mode) {
   s_srv.on("/api/rgb", HTTP_POST, handle_rgb);
   s_srv.on("/api/toner", HTTP_POST, handle_toner);
   s_srv.on("/api/identify", HTTP_POST, handle_identify);
+  s_srv.on("/api/devmode", HTTP_POST, handle_devmode);
   s_srv.on("/api/probe", HTTP_POST, handle_probe);
   s_srv.on("/api/testprint", HTTP_POST, handle_testprint);
   s_srv.on("/api/usbreset", HTTP_POST, handle_usbreset);

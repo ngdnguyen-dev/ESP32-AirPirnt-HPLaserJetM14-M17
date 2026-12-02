@@ -189,9 +189,26 @@ struct StreamReader {
   }
 };
 
-// 2 MB Lock-free SPSC PSRAM Ring Buffer + Async USB TX task
-// Decouples Wi-Fi TCP RX (iPhone AirPrint 600 DPI bursts) from USB 12 Mbps TX so both
-// run 100% in parallel and iPhone finishes uploading in ~1-2s!
+// Fast 16-entry nibble IEEE CRC32 (for deterministic Dry-Run & real print telemetry)
+static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+  static constexpr uint32_t kTbl[16] = {
+    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+    0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+    0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+    0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
+  };
+  crc = ~crc;
+  for (size_t i = 0; i < len; i++) {
+    uint8_t b = data[i];
+    crc = kTbl[(crc ^ b) & 0x0Fu] ^ (crc >> 4);
+    crc = kTbl[(crc ^ (b >> 4)) & 0x0Fu] ^ (crc >> 4);
+  }
+  return ~crc;
+}
+
+// 2 MB Lock-free SPSC PSRAM Ring Buffer + Async Ping-Pong USB TX task
+// Decouples Wi-Fi TCP RX (iPhone AirPrint 600 DPI bursts) from double-buffered 2x8KB USB 12 Mbps TX
+// so both run 100% in parallel, while reacting to Cancel-Job within <=250ms and paper-out via EP0.
 static constexpr size_t PSRAM_RING_CAP = 2u * 1024u * 1024u; // 2 MB (power of 2)
 static constexpr size_t PSRAM_RING_MASK = PSRAM_RING_CAP - 1u;
 
@@ -200,17 +217,37 @@ struct PsramUsbRing {
   volatile uint32_t head;
   volatile uint32_t tail;
   volatile bool producer_done;
+  volatile bool aborted;
   volatile bool consumer_err;
+  volatile bool consumer_canceled;
   volatile bool consumer_exited;
+  volatile bool *cancel_flag;
+  bool dry_run;
   int usb_ch;
   uint32_t total_written;
+  uint32_t crc32;
   SemaphoreHandle_t data_sem;
   SemaphoreHandle_t space_sem;
   SemaphoreHandle_t done_sem;
 
   static void tx_task(void *arg) {
     PsramUsbRing *r = (PsramUsbRing *)arg;
+    if (!r->dry_run && !usb_ipp_stream_begin(r->usb_ch)) {
+      r->consumer_err = true;
+      r->consumer_exited = true;
+      xSemaphoreGive(r->space_sem);
+      xSemaphoreGive(r->done_sem);
+      vTaskDelete(nullptr);
+      return;
+    }
+
     while (true) {
+      if (r->aborted || (r->cancel_flag && *r->cancel_flag)) {
+        r->consumer_canceled = true;
+        if (!r->dry_run) usb_ipp_stream_abort(r->usb_ch);
+        break;
+      }
+
       uint32_t avail = r->head - r->tail;
       if (avail == 0) {
         if (r->producer_done) break;
@@ -231,24 +268,45 @@ struct PsramUsbRing {
       if (chunk > contig) chunk = contig;
 
       __sync_synchronize();
-      int w = usb_ipp_write(r->usb_ch, r->buf + t_idx, chunk, USB_WRITE_TIMEOUT_MS);
-      if (w != (int)chunk) {
-        r->consumer_err = true;
-        xSemaphoreGive(r->space_sem);
-        break;
+      const uint8_t *ptr = r->buf + t_idx;
+      r->crc32 = crc32_update(r->crc32, ptr, chunk);
+
+      if (!r->dry_run) {
+        UsbStreamStatus st = usb_ipp_stream_write(r->usb_ch, ptr, chunk, r->cancel_flag);
+        if (st == USB_STREAM_CANCELED) {
+          r->consumer_canceled = true;
+          xSemaphoreGive(r->space_sem);
+          break;
+        }
+        if (st != USB_STREAM_OK) {
+          r->consumer_err = true;
+          xSemaphoreGive(r->space_sem);
+          break;
+        }
+      } else {
+        taskYIELD();
       }
+
       __sync_synchronize();
       r->tail += chunk;
       r->total_written += chunk;
       xSemaphoreGive(r->space_sem);
     }
+
+    // Drain any final in-flight ping-pong DMA transfer on clean completion
+    if (!r->dry_run && !r->consumer_err && !r->consumer_canceled && !r->aborted) {
+      UsbStreamStatus fs = usb_ipp_stream_flush(r->usb_ch, r->cancel_flag);
+      if (fs == USB_STREAM_CANCELED) r->consumer_canceled = true;
+      else if (fs != USB_STREAM_OK) r->consumer_err = true;
+    }
+
     r->consumer_exited = true;
     xSemaphoreGive(r->space_sem);
     xSemaphoreGive(r->done_sem);
     vTaskDelete(nullptr);
   }
 
-  static PsramUsbRing *start(int ch) {
+  static PsramUsbRing *start(int ch, volatile bool *cancel_flag, bool dry_run) {
     if (!psramFound() || ESP.getFreePsram() < (PSRAM_RING_CAP + 512u * 1024u)) {
       return nullptr;
     }
@@ -259,6 +317,8 @@ struct PsramUsbRing {
     r->space_sem = xSemaphoreCreateBinary();
     r->done_sem = xSemaphoreCreateBinary();
     r->usb_ch = ch;
+    r->cancel_flag = cancel_flag;
+    r->dry_run = dry_run;
     if (!r->buf || !r->data_sem || !r->space_sem || !r->done_sem) {
       if (r->data_sem) vSemaphoreDelete(r->data_sem);
       if (r->space_sem) vSemaphoreDelete(r->space_sem);
@@ -275,13 +335,16 @@ struct PsramUsbRing {
       free(r);
       return nullptr;
     }
-    log_printf(TAG, "PSRAM async USB ring enabled (2 MB parallel Wi-Fi RX / USB TX)");
+    log_printf(TAG, "PSRAM async ring enabled (2 MB parallel Wi-Fi RX / %s)",
+               dry_run ? "DRY-RUN sink" : "2x8KB ping-pong USB TX");
     return r;
   }
 
   bool write_all(const uint8_t *data, size_t n) {
     while (n > 0) {
-      if (consumer_err) return false;
+      if (consumer_err || consumer_canceled || aborted || (cancel_flag && *cancel_flag)) {
+        return false;
+      }
       uint32_t used = head - tail;
       uint32_t free_sp = (uint32_t)PSRAM_RING_CAP - used;
       if (free_sp == 0) {
@@ -308,14 +371,17 @@ struct PsramUsbRing {
     return true;
   }
 
-  bool finish_and_destroy(uint32_t &usb_bytes_out) {
+  bool finish_and_destroy(bool abort_now, uint32_t &usb_bytes_out, uint32_t &crc_out, bool &was_canceled) {
+    if (abort_now) aborted = true;
     producer_done = true;
     xSemaphoreGive(data_sem);
     while (!consumer_exited) {
       xSemaphoreTake(done_sem, pdMS_TO_TICKS(200));
     }
-    bool ok = !consumer_err;
+    bool ok = !consumer_err && !consumer_canceled;
+    was_canceled = consumer_canceled || aborted;
     usb_bytes_out = total_written;
+    crc_out = crc32;
     vSemaphoreDelete(data_sem);
     vSemaphoreDelete(space_sem);
     vSemaphoreDelete(done_sem);
@@ -332,7 +398,11 @@ struct UsbBufWriter {
   size_t cap;
   size_t pos;
   uint32_t total_written;
+  uint32_t crc32;
   bool failed;
+  bool canceled;
+  bool dry_run;
+  volatile bool *cancel_flag;
   PsramUsbRing *ring;
 
   bool flush() {
@@ -341,13 +411,18 @@ struct UsbBufWriter {
     if (ring) {
       if (!ring->write_all(buf, pos)) {
         failed = true;
+        if (ring->consumer_canceled || (cancel_flag && *cancel_flag)) canceled = true;
         return false;
       }
     } else {
-      int w = usb_ipp_write(ch, buf, pos, USB_WRITE_TIMEOUT_MS);
-      if (w != (int)pos) {
-        failed = true;
-        return false;
+      crc32 = crc32_update(crc32, buf, pos);
+      if (!dry_run) {
+        UsbStreamStatus st = usb_ipp_stream_write(ch, buf, pos, cancel_flag);
+        if (st != USB_STREAM_OK) {
+          failed = true;
+          if (st == USB_STREAM_CANCELED) canceled = true;
+          return false;
+        }
       }
     }
     total_written += (uint32_t)pos;
@@ -443,7 +518,6 @@ static bool convert_urf_stream(StreamReader &rd,
   while (true) {
     if (cancel_flag && *cancel_flag) {
       snprintf(res.error, sizeof(res.error), "Job canceled");
-      emit_pjl_eoj(wr);
       free(gray_row); free(enc_row);
       return false;
     }
@@ -503,8 +577,6 @@ static bool convert_urf_stream(StreamReader &rd,
         if ((++yield_ctr & 0x3Fu) == 0) taskYIELD();
 
         if (cancel_flag && *cancel_flag) {
-          pad_white_lines_pwg(wr, width, height - y);
-          emit_pjl_eoj(wr);
           snprintf(res.error, sizeof(res.error), "Job canceled");
           free(gray_row); free(enc_row);
           return false;
@@ -592,8 +664,6 @@ static bool convert_urf_stream(StreamReader &rd,
         if ((++yield_ctr & 0x1Fu) == 0) taskYIELD();
 
         if (cancel_flag && *cancel_flag) {
-          pad_white_lines_pwg(wr, width, height - y);
-          emit_pjl_eoj(wr);
           snprintf(res.error, sizeof(res.error), "Job canceled");
           free(gray_row); free(enc_row);
           return false;
@@ -721,7 +791,6 @@ static bool convert_pwg_stream(StreamReader &rd,
   while (true) {
     if (cancel_flag && *cancel_flag) {
       snprintf(res.error, sizeof(res.error), "Job canceled");
-      emit_pjl_eoj(wr);
       free(gray_row); free(enc_row);
       return false;
     }
@@ -779,8 +848,6 @@ static bool convert_pwg_stream(StreamReader &rd,
         if ((++yield_ctr & 0x3Fu) == 0) taskYIELD();
 
         if (cancel_flag && *cancel_flag) {
-          pad_white_lines_pwg(wr, width, height - y);
-          emit_pjl_eoj(wr);
           snprintf(res.error, sizeof(res.error), "Job canceled");
           free(gray_row); free(enc_row);
           return false;
@@ -868,8 +935,6 @@ static bool convert_pwg_stream(StreamReader &rd,
         if ((++yield_ctr & 0x1Fu) == 0) taskYIELD();
 
         if (cancel_flag && *cancel_flag) {
-          pad_white_lines_pwg(wr, width, height - y);
-          emit_pjl_eoj(wr);
           snprintf(res.error, sizeof(res.error), "Job canceled");
           free(gray_row); free(enc_row);
           return false;
@@ -978,7 +1043,8 @@ RasterConvertResult raster_stream_to_usb(
     void *read_ctx,
     volatile bool *cancel_flag,
     RasterProgressFn progress_fn,
-    void *progress_ctx) {
+    void *progress_ctx,
+    bool dry_run) {
   RasterConvertResult res = {};
 
   // Use 64 KB PSRAM RX buffer on N16R8/N8R8 boards for faster iPhone 600-DPI bursts
@@ -995,10 +1061,13 @@ RasterConvertResult raster_stream_to_usb(
     return res;
   }
 
-  PsramUsbRing *ring = PsramUsbRing::start(usb_ch);
+  PsramUsbRing *ring = PsramUsbRing::start(usb_ch, cancel_flag, dry_run);
+  if (!ring && !dry_run) {
+    usb_ipp_stream_begin(usb_ch);
+  }
 
   StreamReader rd = { read_fn, read_ctx, in_buf, in_cap, 0, 0, 0, false, false };
-  UsbBufWriter wr = { usb_ch, out_buf, 8192, 0, 0, false, ring };
+  UsbBufWriter wr = { usb_ch, out_buf, 8192, 0, 0, 0, false, false, dry_run, cancel_flag, ring };
 
   uint8_t magic[4] = {};
   size_t mgot = rd.read_exact(magic, 4);
@@ -1044,18 +1113,53 @@ RasterConvertResult raster_stream_to_usb(
     log_printf(TAG, "%s", res.error);
   }
 
+  bool is_canceled = (cancel_flag && *cancel_flag) || wr.canceled;
   res.input_bytes = rd.total_read;
+
   if (ring) {
-    wr.flush();
+    if (!is_canceled) wr.flush();
     uint32_t drained_bytes = 0;
-    bool usb_ok = ring->finish_and_destroy(drained_bytes);
+    uint32_t crc_out = 0;
+    bool ring_canceled = false;
+    bool usb_ok = ring->finish_and_destroy(is_canceled, drained_bytes, crc_out, ring_canceled);
     res.usb_bytes = drained_bytes;
-    if (!usb_ok && res.ok) {
+    res.crc32 = crc_out;
+    if (ring_canceled) is_canceled = true;
+    if (!usb_ok && res.ok && !is_canceled) {
       res.ok = false;
       snprintf(res.error, sizeof(res.error), "USB write failed while draining PSRAM ring");
     }
   } else {
+    if (!is_canceled) wr.flush();
+    if (!dry_run) {
+      if (is_canceled) {
+        usb_ipp_stream_abort(usb_ch);
+      } else {
+        UsbStreamStatus fs = usb_ipp_stream_flush(usb_ch, cancel_flag);
+        if (fs == USB_STREAM_CANCELED) is_canceled = true;
+        else if (fs != USB_STREAM_OK && res.ok) {
+          res.ok = false;
+          snprintf(res.error, sizeof(res.error), "USB flush failed");
+        }
+      }
+    }
     res.usb_bytes = wr.total_written;
+    res.crc32 = wr.crc32;
+  }
+
+  res.canceled = is_canceled;
+  if (is_canceled) {
+    res.ok = false;
+    if (!res.error[0]) snprintf(res.error, sizeof(res.error), "Job canceled");
+    // HP M15a safe cancel recovery: flush internal printer USB buffer & terminate mid-page cleanly
+    // so HP M15a never stays stuck blinking waiting for remaining scanlines!
+    if (!dry_run && usb_ch >= 0 && usb_ipp_has_ipp_channels()) {
+      log_printf(TAG, "Job canceled -> HP M15a safe recovery (USB SOFT_RESET + @PJL EOJ/RESET)");
+      usb_ipp_soft_reset();
+      vTaskDelay(pdMS_TO_TICKS(60));
+      static const char PJL_ABORT[] = "\x1b%-12345X@PJL EOJ\r\n@PJL RESET\r\n\x1b%-12345X";
+      usb_ipp_write(usb_ch, (const uint8_t *)PJL_ABORT, sizeof(PJL_ABORT) - 1, 2000);
+    }
   }
 
   free(in_buf);

@@ -32,8 +32,23 @@ void usb_ipp_get_info(UsbPrinterInfo *out);
 int usb_ipp_acquire(uint32_t timeout_ms);
 void usb_ipp_release(int ch);
 
-// 1-way Bulk OUT write to IF 0. Returns bytes written or -1 on error.
+// Streaming Bulk OUT result codes (ping-pong double-buffered DMA + mid-job EP0 paper-out monitor)
+enum UsbStreamStatus : int {
+  USB_STREAM_OK = 0,
+  USB_STREAM_ERR = -1,
+  USB_STREAM_CANCELED = -2
+};
+
+// 1-way synchronous Bulk OUT write to IF 0 (for short PJL commands). Returns bytes written or -1 on error.
 int usb_ipp_write(int ch, const uint8_t *data, size_t len, uint32_t timeout_ms);
+
+// High-throughput double-buffered (2x8 KB ping-pong) Bulk OUT streaming for HP M14-M17.
+// Monitors EP0 GET_PORT_STATUS when stalled (>2s) to detect mid-job paper-out/fault and wait up to 180s.
+// Responds to cancel_flag within <=250 ms by aborting in-flight Bulk OUT transfers.
+bool usb_ipp_stream_begin(int ch);
+UsbStreamStatus usb_ipp_stream_write(int ch, const uint8_t *data, size_t len, volatile bool *cancel_flag);
+UsbStreamStatus usb_ipp_stream_flush(int ch, volatile bool *cancel_flag);
+void usb_ipp_stream_abort(int ch);
 
 // Safe short (<64 B) PJL/PML query over IF 0 Bulk OUT + Bulk IN (0x82).
 // Caller must hold `ch` via usb_ipp_acquire(). Returns reply length (>=0), or -1 on error/overflow.

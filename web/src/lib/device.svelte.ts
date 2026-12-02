@@ -94,9 +94,14 @@ export interface ExtraState {
   };
   sys: {
     free_heap: number;
+    min_free_heap?: number;
     psram_total?: number;
     psram_free?: number;
     uptime_s: number;
+    reset_reason?: string;
+    dry_run?: boolean;
+    time_synced?: boolean;
+    epoch?: number;
     fw_version?: string;
     build_date?: string;
     ota_max?: number;

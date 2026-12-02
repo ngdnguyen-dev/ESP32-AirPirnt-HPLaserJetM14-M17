@@ -19,9 +19,18 @@ static constexpr uint8_t PRN_REQ_GET_DEVICE_ID = 0;
 static constexpr uint8_t PRN_REQ_GET_PORT_STATUS = 1;
 static constexpr uint8_t PRN_REQ_SOFT_RESET = 2;
 
+static constexpr size_t OUT_NUM_XFERS = 2; // Ping-pong double-buffered 2x8 KB Bulk OUT DMA
 static constexpr size_t OUT_BUF_SIZE = 8192;
 static constexpr size_t IN_BUF_SIZE = 64; // Strict single Full-Speed packet (<64B replies only)
 static constexpr size_t CTRL_BUF_SIZE = 1024;
+static constexpr uint32_t STREAM_BUSY_TIMEOUT_MS = 45000;   // Normal fuser warm-up / page busy budget
+static constexpr uint32_t STREAM_FAULT_TIMEOUT_MS = 180000; // Wait up to 3 min for paper reload
+
+struct UsbPrintChannel;
+struct OutSlotCtx {
+  UsbPrintChannel *ch;
+  uint8_t idx;
+};
 
 struct UsbPrintChannel {
   bool valid;
@@ -31,13 +40,16 @@ struct UsbPrintChannel {
   uint8_t ep_in;
   bool claimed;
 
-  usb_transfer_t *out_xfer;
+  usb_transfer_t *out_xfer[OUT_NUM_XFERS];
+  OutSlotCtx out_ctx[OUT_NUM_XFERS];
+  QueueHandle_t out_free_q;
+  SemaphoreHandle_t out_done_sem;
+  volatile int out_inflight_cnt;
+  volatile usb_transfer_status_t out_err_status;
+
   usb_transfer_t *in_xfer;
-  SemaphoreHandle_t out_sem;
   SemaphoreHandle_t in_sem;
-  volatile bool out_inflight;
   volatile bool in_inflight;
-  volatile usb_transfer_status_t out_status;
   volatile usb_transfer_status_t in_status;
   volatile int in_actual;
 };
@@ -91,12 +103,18 @@ static void ctrl_cb(usb_transfer_t *xfer) {
 }
 
 static void out_cb(usb_transfer_t *xfer) {
-  UsbPrintChannel *ch = (UsbPrintChannel *)xfer->context;
-  if (ch) {
-    ch->out_status = xfer->status;
-    ch->out_inflight = false;
-    xSemaphoreGive(ch->out_sem);
+  OutSlotCtx *ctx = (OutSlotCtx *)xfer->context;
+  if (!ctx || !ctx->ch) return;
+  UsbPrintChannel *ch = ctx->ch;
+  if (xfer->status != USB_TRANSFER_STATUS_COMPLETED &&
+      ch->out_err_status == USB_TRANSFER_STATUS_COMPLETED) {
+    ch->out_err_status = xfer->status;
   }
+  __sync_synchronize();
+  __sync_fetch_and_sub(&ch->out_inflight_cnt, 1);
+  uint8_t slot = ctx->idx;
+  if (ch->out_free_q) xQueueSend(ch->out_free_q, &slot, 0);
+  if (ch->out_done_sem) xSemaphoreGive(ch->out_done_sem);
 }
 
 static void in_cb(usb_transfer_t *xfer) {
@@ -277,13 +295,15 @@ static void teardown_device() {
   // Wait for any in-flight transfers
   uint32_t t1 = millis();
   while ((millis() - t1) < 1000) {
-    if (!s_ctrl_inflight && !s_chan.out_inflight && !s_chan.in_inflight) break;
+    if (!s_ctrl_inflight && s_chan.out_inflight_cnt <= 0 && !s_chan.in_inflight) break;
     usb_host_client_handle_events(s_client, pdMS_TO_TICKS(20));
   }
 
-  if (s_chan.out_xfer) {
-    usb_host_transfer_free(s_chan.out_xfer);
-    s_chan.out_xfer = nullptr;
+  for (size_t i = 0; i < OUT_NUM_XFERS; i++) {
+    if (s_chan.out_xfer[i]) {
+      usb_host_transfer_free(s_chan.out_xfer[i]);
+      s_chan.out_xfer[i] = nullptr;
+    }
   }
   if (s_chan.in_xfer) {
     usb_host_transfer_free(s_chan.in_xfer);
@@ -293,14 +313,19 @@ static void teardown_device() {
     usb_host_interface_release(s_client, s_dev, s_chan.intf_num);
     s_chan.claimed = false;
   }
-  if (s_chan.out_sem) {
-    vSemaphoreDelete(s_chan.out_sem);
-    s_chan.out_sem = nullptr;
+  if (s_chan.out_free_q) {
+    vQueueDelete(s_chan.out_free_q);
+    s_chan.out_free_q = nullptr;
+  }
+  if (s_chan.out_done_sem) {
+    vSemaphoreDelete(s_chan.out_done_sem);
+    s_chan.out_done_sem = nullptr;
   }
   if (s_chan.in_sem) {
     vSemaphoreDelete(s_chan.in_sem);
     s_chan.in_sem = nullptr;
   }
+  s_chan.out_inflight_cnt = 0;
   s_chan.valid = false;
 
   if (s_ctrl_xfer) {
@@ -375,13 +400,29 @@ static void open_new_device(uint8_t dev_addr) {
     err = usb_host_interface_claim(s_client, s_dev, s_chan.intf_num, s_chan.alt_setting);
     if (err == ESP_OK) {
       s_chan.claimed = true;
-      s_chan.out_sem = xSemaphoreCreateBinary();
+      s_chan.out_free_q = xQueueCreate(OUT_NUM_XFERS, sizeof(uint8_t));
+      s_chan.out_done_sem = xSemaphoreCreateBinary();
+      s_chan.out_inflight_cnt = 0;
+      s_chan.out_err_status = USB_TRANSFER_STATUS_COMPLETED;
       if (s_chan.ep_in) s_chan.in_sem = xSemaphoreCreateBinary();
-      if (usb_host_transfer_alloc(OUT_BUF_SIZE, 0, &s_chan.out_xfer) == ESP_OK) {
-        s_chan.out_xfer->device_handle = s_dev;
-        s_chan.out_xfer->bEndpointAddress = s_chan.ep_out;
-        s_chan.out_xfer->callback = out_cb;
-        s_chan.out_xfer->context = &s_chan;
+
+      bool alloc_ok = (s_chan.out_free_q != nullptr && s_chan.out_done_sem != nullptr);
+      for (size_t i = 0; i < OUT_NUM_XFERS && alloc_ok; i++) {
+        if (usb_host_transfer_alloc(OUT_BUF_SIZE, 0, &s_chan.out_xfer[i]) == ESP_OK) {
+          s_chan.out_ctx[i].ch = &s_chan;
+          s_chan.out_ctx[i].idx = (uint8_t)i;
+          s_chan.out_xfer[i]->device_handle = s_dev;
+          s_chan.out_xfer[i]->bEndpointAddress = s_chan.ep_out;
+          s_chan.out_xfer[i]->callback = out_cb;
+          s_chan.out_xfer[i]->context = &s_chan.out_ctx[i];
+          uint8_t slot = (uint8_t)i;
+          xQueueSend(s_chan.out_free_q, &slot, 0);
+        } else {
+          alloc_ok = false;
+        }
+      }
+
+      if (alloc_ok) {
         if (s_chan.ep_in && usb_host_transfer_alloc(IN_BUF_SIZE, 0, &s_chan.in_xfer) == ESP_OK) {
           s_chan.in_xfer->device_handle = s_dev;
           s_chan.in_xfer->bEndpointAddress = s_chan.ep_in;
@@ -391,10 +432,10 @@ static void open_new_device(uint8_t dev_addr) {
         int idx = 0;
         xQueueSend(s_chan_pool, &idx, 0);
         claimed_ok = true;
-        log_printf(TAG, "Claimed USB Printer IF %u alt %u (OUT=0x%02X IN=0x%02X)",
+        log_printf(TAG, "Claimed USB Printer IF %u alt %u (OUT=0x%02X 2x8KB ping-pong, IN=0x%02X)",
                    s_chan.intf_num, s_chan.alt_setting, s_chan.ep_out, s_chan.ep_in);
       } else {
-        log_printf(TAG, "Failed to alloc Bulk OUT transfer");
+        log_printf(TAG, "Failed to alloc double-buffered Bulk OUT transfers");
         s_chan.valid = false;
       }
     } else {
@@ -527,42 +568,205 @@ void usb_ipp_release(int ch) {
   xQueueSend(s_chan_pool, &ch, 0);
 }
 
+static void reset_out_slots_idle() {
+  if (!s_chan.out_free_q || s_chan.out_inflight_cnt > 0) return;
+  xQueueReset(s_chan.out_free_q);
+  for (uint8_t i = 0; i < OUT_NUM_XFERS; i++) {
+    xQueueSend(s_chan.out_free_q, &i, 0);
+  }
+  s_chan.out_err_status = USB_TRANSFER_STATUS_COMPLETED;
+}
+
+void usb_ipp_stream_abort(int ch_idx) {
+  if (ch_idx != 0 || !s_chan.valid) return;
+  if (s_chan.out_inflight_cnt > 0 && s_dev) {
+    abort_endpoint_safe(s_chan.ep_out);
+    uint32_t t0 = millis();
+    while (s_chan.out_inflight_cnt > 0 && (millis() - t0) < 1500) {
+      xSemaphoreTake(s_chan.out_done_sem, pdMS_TO_TICKS(50));
+    }
+  }
+  reset_out_slots_idle();
+}
+
+bool usb_ipp_stream_begin(int ch_idx) {
+  if (ch_idx != 0 || s_gone || !s_chan.valid || !s_chan.out_free_q) return false;
+  if (s_chan.out_inflight_cnt > 0) {
+    usb_ipp_stream_abort(ch_idx);
+  }
+  reset_out_slots_idle();
+  return true;
+}
+
+// Wait for either a free ping-pong Bulk OUT slot (want_slot != nullptr) OR all in-flight transfers to drain
+// (want_slot == nullptr). While stalled >2s, polls EP0 GET_PORT_STATUS to detect mid-job paper-out/fault
+// on HP M14-M17 and extends the wait budget up to 180s while staying responsive to cancel_flag (<=250ms).
+static UsbStreamStatus wait_stream_ready(int ch_idx, uint8_t *want_slot, volatile bool *cancel_flag) {
+  uint32_t t_wait = millis();
+  uint32_t last_ep0_ms = 0;
+  bool in_fault = false;
+  bool fault_logged = false;
+
+  while (true) {
+    if (s_gone || !s_chan.valid) return USB_STREAM_ERR;
+    if (cancel_flag && *cancel_flag) {
+      usb_ipp_stream_abort(ch_idx);
+      return USB_STREAM_CANCELED;
+    }
+    if (s_chan.out_err_status != USB_TRANSFER_STATUS_COMPLETED) {
+      usb_transfer_status_t st = s_chan.out_err_status;
+      log_printf(TAG, "OUT stream error status=%d", (int)st);
+      usb_ipp_stream_abort(ch_idx);
+      return USB_STREAM_ERR;
+    }
+
+    if (want_slot) {
+      if (xQueueReceive(s_chan.out_free_q, want_slot, pdMS_TO_TICKS(250)) == pdTRUE) {
+        if (in_fault) {
+          uint8_t ps = 0x18;
+          usb_ipp_get_port_status(&ps);
+          log_printf(TAG, "HP M15a resumed after pause (port=0x%02X)", ps);
+        }
+        return USB_STREAM_OK;
+      }
+    } else {
+      if (s_chan.out_inflight_cnt <= 0) {
+        if (s_chan.out_err_status != USB_TRANSFER_STATUS_COMPLETED) {
+          usb_ipp_stream_abort(ch_idx);
+          return USB_STREAM_ERR;
+        }
+        if (in_fault) {
+          uint8_t ps = 0x18;
+          usb_ipp_get_port_status(&ps);
+          log_printf(TAG, "HP M15a resumed and finished page (port=0x%02X)", ps);
+        }
+        return USB_STREAM_OK;
+      }
+      xSemaphoreTake(s_chan.out_done_sem, pdMS_TO_TICKS(250));
+    }
+
+    uint32_t now = millis();
+    uint32_t elapsed = now - t_wait;
+    if (elapsed >= 2000u && (last_ep0_ms == 0 || (now - last_ep0_ms) >= 1500u)) {
+      last_ep0_ms = now;
+      uint8_t ps = 0x18;
+      if (usb_ipp_get_port_status(&ps)) {
+        bool fault = ((ps & 0x20) != 0) || ((ps & 0x08) == 0);
+        if (fault && !fault_logged) {
+          fault_logged = true;
+          in_fault = true;
+          log_printf(TAG, "HP M15a %s mid-job (port=0x%02X) — waiting up to %us for reload...",
+                     (ps & 0x20) ? "OUT OF PAPER" : "PRINTER ERROR", ps,
+                     (unsigned)(STREAM_FAULT_TIMEOUT_MS / 1000u));
+        } else if (!fault && in_fault) {
+          in_fault = false;
+          log_printf(TAG, "HP M15a fault cleared (port=0x%02X) — continuing...", ps);
+        }
+      }
+    }
+
+    uint32_t budget = (in_fault || fault_logged) ? STREAM_FAULT_TIMEOUT_MS : STREAM_BUSY_TIMEOUT_MS;
+    if (elapsed >= budget) {
+      log_printf(TAG, "OUT stream timeout (%us, fault=%d), aborting EP 0x%02X",
+                 (unsigned)(elapsed / 1000u), in_fault ? 1 : 0, s_chan.ep_out);
+      usb_ipp_stream_abort(ch_idx);
+      return USB_STREAM_ERR;
+    }
+  }
+}
+
+UsbStreamStatus usb_ipp_stream_write(int ch_idx, const uint8_t *data, size_t len, volatile bool *cancel_flag) {
+  if (ch_idx != 0 || !data) return USB_STREAM_ERR;
+  if (len == 0) return USB_STREAM_OK;
+  if (s_gone || !s_chan.valid || !s_chan.out_free_q) return USB_STREAM_ERR;
+
+  size_t off = 0;
+  while (off < len) {
+    uint8_t slot = 0;
+    UsbStreamStatus ws = wait_stream_ready(ch_idx, &slot, cancel_flag);
+    if (ws != USB_STREAM_OK) return ws;
+
+    // Re-check error status right after acquiring slot
+    if (s_chan.out_err_status != USB_TRANSFER_STATUS_COMPLETED) {
+      xQueueSend(s_chan.out_free_q, &slot, 0);
+      usb_ipp_stream_abort(ch_idx);
+      return USB_STREAM_ERR;
+    }
+
+    size_t chunk = len - off;
+    if (chunk > OUT_BUF_SIZE) chunk = OUT_BUF_SIZE;
+
+    usb_transfer_t *xfer = s_chan.out_xfer[slot];
+    memcpy(xfer->data_buffer, data + off, chunk);
+    xfer->num_bytes = chunk;
+    xfer->timeout_ms = 0; // Managed dynamically by wait_stream_ready (cancel + paper-out aware)
+    __sync_fetch_and_add(&s_chan.out_inflight_cnt, 1);
+
+    esp_err_t err = usb_host_transfer_submit(xfer);
+    if (err != ESP_OK) {
+      __sync_fetch_and_sub(&s_chan.out_inflight_cnt, 1);
+      xQueueSend(s_chan.out_free_q, &slot, 0);
+      log_printf(TAG, "OUT ping-pong submit failed: %s", esp_err_to_name(err));
+      usb_ipp_stream_abort(ch_idx);
+      return USB_STREAM_ERR;
+    }
+    off += chunk;
+  }
+  return USB_STREAM_OK;
+}
+
+UsbStreamStatus usb_ipp_stream_flush(int ch_idx, volatile bool *cancel_flag) {
+  if (ch_idx != 0 || s_gone || !s_chan.valid) return USB_STREAM_ERR;
+  return wait_stream_ready(ch_idx, nullptr, cancel_flag);
+}
+
 int usb_ipp_write(int ch_idx, const uint8_t *data, size_t len, uint32_t timeout_ms) {
   if (ch_idx != 0 || !data) return -1;
   if (len == 0) return 0;
-  if (s_gone || !s_chan.valid || !s_chan.out_xfer) return -1;
+  if (s_gone || !s_chan.valid || !s_chan.out_free_q) return -1;
+
+  if (!usb_ipp_stream_begin(ch_idx)) return -1;
 
   size_t sent = 0;
   while (sent < len) {
     if (s_gone) return -1;
+    uint8_t slot = 0;
+    if (xQueueReceive(s_chan.out_free_q, &slot, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+      usb_ipp_stream_abort(ch_idx);
+      return -1;
+    }
     size_t chunk = len - sent;
     if (chunk > OUT_BUF_SIZE) chunk = OUT_BUF_SIZE;
 
-    xSemaphoreTake(s_chan.out_sem, 0);
-    memcpy(s_chan.out_xfer->data_buffer, data + sent, chunk);
-    s_chan.out_xfer->num_bytes = chunk;
-    s_chan.out_xfer->timeout_ms = timeout_ms;
-    s_chan.out_inflight = true;
+    xSemaphoreTake(s_chan.out_done_sem, 0);
+    usb_transfer_t *xfer = s_chan.out_xfer[slot];
+    memcpy(xfer->data_buffer, data + sent, chunk);
+    xfer->num_bytes = chunk;
+    xfer->timeout_ms = timeout_ms;
+    __sync_fetch_and_add(&s_chan.out_inflight_cnt, 1);
 
-    esp_err_t err = usb_host_transfer_submit(s_chan.out_xfer);
+    esp_err_t err = usb_host_transfer_submit(xfer);
     if (err != ESP_OK) {
-      s_chan.out_inflight = false;
+      __sync_fetch_and_sub(&s_chan.out_inflight_cnt, 1);
+      xQueueSend(s_chan.out_free_q, &slot, 0);
       log_printf(TAG, "OUT submit failed: %s", esp_err_to_name(err));
       return -1;
     }
 
-    if (xSemaphoreTake(s_chan.out_sem, pdMS_TO_TICKS(timeout_ms + 500)) != pdTRUE) {
-      log_printf(TAG, "OUT timeout (%u ms), aborting EP 0x%02X", timeout_ms, s_chan.ep_out);
-      abort_endpoint_safe(s_chan.ep_out);
-      xSemaphoreTake(s_chan.out_sem, pdMS_TO_TICKS(1000));
-      return -1;
+    uint32_t t0 = millis();
+    while (s_chan.out_inflight_cnt > 0) {
+      uint32_t el = millis() - t0;
+      if (el >= timeout_ms + 500u) {
+        log_printf(TAG, "OUT timeout (%u ms), aborting EP 0x%02X", timeout_ms, s_chan.ep_out);
+        usb_ipp_stream_abort(ch_idx);
+        return -1;
+      }
+      xSemaphoreTake(s_chan.out_done_sem, pdMS_TO_TICKS(100));
     }
 
-    if (s_chan.out_status != USB_TRANSFER_STATUS_COMPLETED) {
-      log_printf(TAG, "OUT error status=%d", (int)s_chan.out_status);
-      if (s_chan.out_status == USB_TRANSFER_STATUS_STALL) {
-        abort_endpoint_safe(s_chan.ep_out);
-      }
+    if (s_chan.out_err_status != USB_TRANSFER_STATUS_COMPLETED) {
+      log_printf(TAG, "OUT error status=%d", (int)s_chan.out_err_status);
+      usb_ipp_stream_abort(ch_idx);
       return -1;
     }
     sent += chunk;

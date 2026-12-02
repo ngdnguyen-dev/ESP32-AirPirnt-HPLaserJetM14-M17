@@ -1,4 +1,5 @@
 #include "log_ring.h"
+#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -35,8 +36,18 @@ void log_printf(const char *tag, const char *fmt, ...) {
 
   char line[440];
   unsigned long ms = millis();
-  int llen = snprintf(line, sizeof(line), "[%lu.%03lu][%s] %s\n",
-                      ms / 1000UL, ms % 1000UL, tag ? tag : "SYS", msg);
+  time_t now_t = time(nullptr);
+  int llen;
+  if (now_t >= 1700000000L) {
+    struct tm tm_now;
+    localtime_r(&now_t, &tm_now);
+    llen = snprintf(line, sizeof(line), "[%02d:%02d:%02d][%s] %s\n",
+                    tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+                    tag ? tag : "SYS", msg);
+  } else {
+    llen = snprintf(line, sizeof(line), "[%lu.%03lu][%s] %s\n",
+                    ms / 1000UL, ms % 1000UL, tag ? tag : "SYS", msg);
+  }
   if (llen <= 0) return;
   if ((size_t)llen >= sizeof(line)) llen = sizeof(line) - 1;
 

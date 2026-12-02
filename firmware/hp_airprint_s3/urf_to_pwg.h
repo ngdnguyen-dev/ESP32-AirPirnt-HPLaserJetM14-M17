@@ -12,22 +12,25 @@ typedef void (*RasterProgressFn)(void *ctx, uint32_t pages_done, uint32_t usb_by
 
 struct RasterConvertResult {
   bool ok;
+  bool canceled;
   uint32_t pages;
   uint32_t input_bytes;
   uint32_t usb_bytes;
+  uint32_t crc32;
   char error[96];
 };
 
 // Stream an incoming document (image/urf "UNIRAST\0", image/pwg-raster "RaS2",
 // or raw PJL) and write HP M15a-compatible PJL + PWG_RASTER (sgray_8) to USB IF 0.
-// Caller must have acquired `usb_ch` via usb_ipp_acquire().
+// Caller must have acquired `usb_ch` via usb_ipp_acquire() unless `dry_run` is true.
 RasterConvertResult raster_stream_to_usb(
     int usb_ch,
     RasterReadFn read_fn,
     void *read_ctx,
     volatile bool *cancel_flag,
     RasterProgressFn progress_fn,
-    void *progress_ctx);
+    void *progress_ctx,
+    bool dry_run = false);
 
 // Helper to build a PWG 5102.4 1796-byte sgray_8 page header.
 void pwg_build_sgray8_header(uint8_t hdr[1796],
